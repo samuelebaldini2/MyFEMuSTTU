@@ -75,10 +75,15 @@ void InitializeSurfaceQuadrature(Mesh& mesh) {
   for(unsigned element = mesh._elementOffset[processor]; element < mesh._elementOffset[processor+1U]; ++element) localGeometry[mesh.GetElementType(element)] = 1;
   MPI_Allreduce(localGeometry,globalGeometry,6,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
   surfaceRules.resize(6);
-  for(unsigned geometry = 0; geometry < 6; ++geometry) if(globalGeometry[geometry]) { surfaceRules[geometry].reset(new CutFemWeight_LS<TypeIO,SurfaceFitPrecision>(static_cast<GeomElType>(geometry),surfaceMomentOrder,"legendre")); surfaceRules[geometry]->SetDirectionValidation(0); surfaceRules[geometry]->SetOuterQuadratureRules(surfaceQuadratureRules); }
+  for(unsigned geometry = 0; geometry < 6; ++geometry) if(globalGeometry[geometry]) { 
+    surfaceRules[geometry].reset(new CutFemWeight_LS<TypeIO,SurfaceFitPrecision>(static_cast<GeomElType>(geometry),surfaceMomentOrder,"legendre")); 
+    surfaceRules[geometry]->SetDirectionValidation(0); 
+    surfaceRules[geometry]->SetOuterQuadratureRules(surfaceQuadratureRules); 
+    if(surfaceRules[geometry]->GetDimension() == 3) surfaceRules[geometry]->SetSpatialFallback(true, 50000);
+  }
   initializedSurfaceOrder = surfaceMomentOrder;
   initializedSurfaceRules = surfaceQuadratureRules;
-  if(rule->GetDimension() == 3) rule->SetSpatialFallback(true, 50000);
+  
   surfaceFem.reset(new Fem(2U*surfaceMomentOrder,mesh.GetDimension()));
 }
 

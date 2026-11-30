@@ -6,8 +6,13 @@
 #include <boost/multiprecision/cpp_bin_float.hpp>
 #include "gram_smithLS.hpp"
 #include <Eigen/Dense>
+#include <map>
+#include <cfenv>
+#include <cfloat>
+#include <type_traits>
 #include "CutFemLevelSetData.hpp"
 #include "CutFemPreparedMoments.hpp"
+#include "FixedSpatialSurfaceQuadrature.hpp"
 
 
 namespace boost {
@@ -33,6 +38,20 @@ class CutFemWeight_LS {
       FELevelSetMoments::GaussKronrodRules::All();
       BuildMomentToWeight();
     }
+
+    void SetSpatialFallback(bool enabled, unsigned maxAdaptiveEvaluations = 50000) {
+      if(_dim != 3 || (_spatialFallbackEnabled == enabled && _spatialAdaptiveLimit == maxAdaptiveEvaluations)) return;
+      _spatialFallbackEnabled = enabled;
+      _spatialAdaptiveLimit = maxAdaptiveEvaluations;
+      _lastFallbackWork = {};
+      ClearCache();
+    }
+
+    const FELevelSetMoments::SpatialFallbackWork& GetLastSpatialFallbackWork() const { return _lastFallbackWork; }
+
+    void SetHexFallback(bool enabled, unsigned maxAdaptiveEvaluations = 50000) { if(_geomElemType == HEX) SetSpatialFallback(enabled,maxAdaptiveEvaluations); }
+
+    const FELevelSetMoments::HexFallbackWork& GetLastHexFallbackWork() const { return _lastFallbackWork; }
 
     void SetIntegrationDirection(const unsigned direction) {
       const unsigned maximum = _geomElemType == LINE ? 1U : (_geomElemType == QUAD ? 2U : (_geomElemType == TRI ? 3U : (_geomElemType == TET ? 4U : 6U)));
@@ -61,6 +80,7 @@ class CutFemWeight_LS {
     }
 
     void ClearCache() {
+      _cachedFixedSpatial = false;
       _nodalWeightCacheValid = false;
       _nodalValues.clear();
       _nodalGeometryCoordinates.clear();
@@ -121,26 +141,24 @@ class CutFemWeight_LS {
     }
 
     void GetNormalSurfaceWeightsFromNodalGeometry(const std::vector<double>& nodalValues, const std::vector<std::vector<double>>& coordinates, std::vector<TypeIO>& positiveWeight, std::vector<std::vector<TypeIO>>& normalWeight, double absoluteTolerance, double relativeTolerance, const FELevelSetMoments::OuterQuadratureRules& rules) {
-      if(_dim != 3) throw std::invalid_argument("Three normal surface weights require a three-dimensional element.");
-      for(unsigned component = 0; component < normalWeight.size(); ++component) if(&positiveWeight == &normalWeight[component]) throw std::invalid_argument("Volume and normal weights require distinct output vectors.");
-      std::vector<TypeIO> positive;
-      std::vector<std::vector<TypeIO>> result(3);
-      for(unsigned component = 0; component < 3; ++component) GetNodalWeightPair(nodalValues,positive,result[component],absoluteTolerance,relativeTolerance,true,rules,&coordinates,false,static_cast<int>(component));
-      positiveWeight.swap(positive);
-      normalWeight.swap(result);
+      _preparedData.Reset(_geomElemType,nodalValues,_maximumCertificationDepth);
+      GetSurfaceWeightComponents(_preparedData,coordinates,positiveWeight,nullptr,normalWeight,absoluteTolerance,relativeTolerance,rules);
+    }
+
+    void GetTangentialAndNormalSurfaceWeightsFromNodalGeometry(const std::vector<double>& nodalValues, const std::vector<std::vector<double>>& coordinates, std::vector<TypeIO>& positive, std::vector<TypeIO>& tangential, std::vector<std::vector<TypeIO>>& normals, double absolute = 1e-12, double relative = 1e-12) {
+      _preparedData.Reset(_geomElemType,nodalValues,_maximumCertificationDepth);
+      GetSurfaceWeightComponents(_preparedData,coordinates,positive,&tangential,normals,absolute,relative,_outerQuadratureRules);
     }
 
     void GetWeightsFromLevelSetData(const CutFemLevelSetData& data, std::vector<TypeIO>& positive, std::vector<TypeIO>& delta, double absolute = 1e-12, double relative = 1e-12, bool referenceSurface = false) { GetPreparedWeightPair(data,positive,delta,absolute,relative,referenceSurface,_outerQuadratureRules); }
     void GetPhysicalSurfaceWeightsFromLevelSetData(const CutFemLevelSetData& data, const std::vector<std::vector<double>>& coordinates, std::vector<TypeIO>& positive, std::vector<TypeIO>& surface, double absolute = 1e-12, double relative = 1e-12) { GetPreparedWeightPair(data,positive,surface,absolute,relative,true,_outerQuadratureRules,&coordinates); }
     void GetTangentialSurfaceWeightsFromLevelSetData(const CutFemLevelSetData& data, const std::vector<std::vector<double>>& coordinates, std::vector<TypeIO>& positive, std::vector<TypeIO>& surface, double absolute = 1e-12, double relative = 1e-12) { GetPreparedWeightPair(data,positive,surface,absolute,relative,true,_outerQuadratureRules,&coordinates,true); }
     void GetNormalSurfaceWeightsFromLevelSetData(const CutFemLevelSetData& data, const std::vector<std::vector<double>>& coordinates, std::vector<TypeIO>& positive, std::vector<std::vector<TypeIO>>& surface, double absolute = 1e-12, double relative = 1e-12) {
-      if(_dim != 3) throw std::invalid_argument("Three normal surface weights require a three-dimensional element.");
-      for(unsigned component = 0; component < surface.size(); ++component) if(&positive == &surface[component]) throw std::invalid_argument("Volume and normal weights require distinct output vectors.");
-      std::vector<TypeIO> resultPositive;
-      std::vector<std::vector<TypeIO>> result(3);
-      for(unsigned component = 0; component < 3; ++component) GetPreparedWeightPair(data,resultPositive,result[component],absolute,relative,true,_outerQuadratureRules,&coordinates,false,static_cast<int>(component));
-      positive.swap(resultPositive);
-      surface.swap(result);
+      GetSurfaceWeightComponents(data,coordinates,positive,nullptr,surface,absolute,relative,_outerQuadratureRules);
+    }
+
+    void GetTangentialAndNormalSurfaceWeightsFromLevelSetData(const CutFemLevelSetData& data, const std::vector<std::vector<double>>& coordinates, std::vector<TypeIO>& positive, std::vector<TypeIO>& tangential, std::vector<std::vector<TypeIO>>& normals, double absolute = 1e-12, double relative = 1e-12) {
+      GetSurfaceWeightComponents(data,coordinates,positive,&tangential,normals,absolute,relative,_outerQuadratureRules);
     }
 
     // Returns the last actually integrated pair; cached weight returns do not replace it.
@@ -180,11 +198,81 @@ class CutFemWeight_LS {
     }
 
   private:
-    void GetPreparedWeightPair(const CutFemLevelSetData& data, std::vector<TypeIO>& positive, std::vector<TypeIO>& surface, double absolute, double relative, bool referenceSurface, const FELevelSetMoments::OuterQuadratureRules& rules, const std::vector<std::vector<double>>* coordinates = nullptr, bool inverseSurface = false, int normalComponent = -1) {
+    void GetSurfaceWeightComponents(const CutFemLevelSetData& data, const std::vector<std::vector<double>>& coordinates, std::vector<TypeIO>& positive, std::vector<TypeIO>* tangential, std::vector<std::vector<TypeIO>>& normals, double absolute, double relative, const FELevelSetMoments::OuterQuadratureRules& rules) {
+      if(_dim != 3) throw std::invalid_argument("Three normal surface weights require a three-dimensional element.");
+      if(&positive == tangential) throw std::invalid_argument("Volume and tangential weights require distinct output vectors.");
+      for(const std::vector<TypeIO>& component : normals) if(&component == &positive || &component == tangential) throw std::invalid_argument("Volume, tangential and normal weights require distinct output vectors.");
+      if(_spatialFallbackEnabled) { GetBoundedSpatialWeights(data,coordinates,positive,tangential,&normals,absolute,relative,rules); return; }
+      GetAdaptiveSurfaceComponents(data,coordinates,positive,tangential,&normals,absolute,relative,rules);
+    }
+
+    void GetAdaptiveSurfaceComponents(const CutFemLevelSetData& data, const std::vector<std::vector<double>>& coordinates, std::vector<TypeIO>& positive, std::vector<TypeIO>* tangential, std::vector<std::vector<TypeIO>>* normals, double absolute, double relative, const FELevelSetMoments::OuterQuadratureRules& rules) {
+      FELevelSetMoments::SharedSurfaceSlices shared;
+      if(_integrationDirection == 0 && (_spatialFallbackEnabled || _geomElemType == HEX || data.GetNodalValues().size() < CutFemLevelSetData::NodalCount(_geomElemType,SECOND))) for(int component = tangential == nullptr ? 0 : -1; component < (normals == nullptr ? 0 : 3); ++component) shared.surfaceBlocks |= 1U<<(component+2);
+      std::vector<TypeIO> resultPositive, resultTangential;
+      std::vector<std::vector<TypeIO>> resultNormals(normals == nullptr ? 0 : 3);
+      if(tangential != nullptr) GetPreparedWeightPair(data,resultPositive,resultTangential,absolute,relative,true,rules,&coordinates,true,-1,&shared);
+      for(unsigned component = 0; component < resultNormals.size(); ++component) GetPreparedWeightPair(data,resultPositive,resultNormals[component],absolute,relative,true,rules,&coordinates,false,component,&shared);
+      positive.swap(resultPositive);
+      if(tangential != nullptr) tangential->swap(resultTangential);
+      if(normals != nullptr) normals->swap(resultNormals);
+    }
+
+    template<unsigned blocks> void FitFixedSpatialWeights(const CutFemLevelSetData& data, const std::vector<std::vector<double>>& coordinates, double absolute, double relative, bool reusePositive) {
+      std::vector<std::array<long double,blocks>> moments;
+      FELevelSetMoments::FixedSpatialSurfaceQuadrature::Integrate<blocks>(data,coordinates,_qM,_preparedWorkspace,moments,_lastFallbackWork,_fixedPowers,!reusePositive);
+      if(!reusePositive) for(unsigned n = 0; n < _L; ++n) _fPair(n,0) = static_cast<TypeA>(moments[n][0]);
+      for(unsigned component = 1; component < blocks; ++component) {
+        for(unsigned n = 0; n < _L; ++n) _fPair(n,1) = static_cast<TypeA>(moments[n][component]);
+        const unsigned mode = component+(blocks == 4 ? 2U : 1U);
+        std::vector<TypeIO> positive;
+        EvaluateMomentWeightPair(positive,_nodalDeltaWeightCache[mode],reusePositive || component > 1,absolute,relative);
+        if(!reusePositive && component == 1) _nodalPositiveWeight.swap(positive);
+      }
+      _nodalPositiveScaled = true;
+      _haveIntegratedMoments = true;
+    }
+
+    void GetBoundedSpatialWeights(const CutFemLevelSetData& data, const std::vector<std::vector<double>>& coordinates, std::vector<TypeIO>& positive, std::vector<TypeIO>* tangential, std::vector<std::vector<TypeIO>>* normals, double absolute, double relative, const FELevelSetMoments::OuterQuadratureRules& rules) {
+      if(data.GetGeometry() != _geomElemType || data.GetDimension() != 3 || data.GetRootDimension() != 3 || data.GetNodalValues().empty()) throw std::invalid_argument("Bounded spatial weights require the matching native 3D nodal record.");
+      _lastFallbackWork = {};
+      const bool sameFixed = _cachedFixedSpatial && SameNodalInput(data.GetNodalValues(),&coordinates,absolute,relative,rules);
+      if(!sameFixed) {
+        if(_cachedFixedSpatial) ClearCache();
+        FELevelSetMoments::SpatialAdaptiveBudget budget(_lastFallbackWork,_spatialAdaptiveLimit);
+        try {
+          FELevelSetMoments::QuadratureAccuracyRetryScope scope(true);
+          GetAdaptiveSurfaceComponents(data,coordinates,positive,tangential,normals,absolute,relative,rules);
+          return;
+        }
+        catch(const FELevelSetMoments::SpatialAdaptiveLimitReached&) {}
+        catch(const FELevelSetMoments::QuadratureAccuracyRetry&) {}
+        ClearCache();
+        _haveIntegratedMoments = false;
+      }
+      const bool needTangential = tangential != nullptr && (!sameFixed || _nodalDeltaWeightCache[2].empty());
+      const bool needNormals = normals != nullptr && (!sameFixed || _nodalDeltaWeightCache[3].empty());
+      if(needTangential || needNormals) {
+        _nodalWeightCacheValid = false;
+        _haveIntegratedMoments = false;
+        if(needTangential && needNormals) FitFixedSpatialWeights<5>(data,coordinates,absolute,relative,sameFixed);
+        else if(needNormals) FitFixedSpatialWeights<4>(data,coordinates,absolute,relative,sameFixed);
+        else FitFixedSpatialWeights<2>(data,coordinates,absolute,relative,sameFixed);
+        if(!sameFixed) StoreNodalInput(data.GetNodalValues(),&coordinates,absolute,relative,rules);
+        _cachedFixedSpatial = true;
+        _nodalWeightCacheValid = true;
+      }
+      _lastFallbackWork.usedFixedRule = true;
+      positive = _nodalPositiveWeight;
+      if(tangential != nullptr) *tangential = _nodalDeltaWeightCache[2];
+      if(normals != nullptr) normals->assign(_nodalDeltaWeightCache.begin()+3,_nodalDeltaWeightCache.end());
+    }
+
+    void GetPreparedWeightPair(const CutFemLevelSetData& data, std::vector<TypeIO>& positive, std::vector<TypeIO>& surface, double absolute, double relative, bool referenceSurface, const FELevelSetMoments::OuterQuadratureRules& rules, const std::vector<std::vector<double>>* coordinates = nullptr, bool inverseSurface = false, int normalComponent = -1, FELevelSetMoments::SharedSurfaceSlices* shared = nullptr) {
       if(data.GetGeometry() != _geomElemType || data.GetDimension() != _dim || data.GetRootDimension() != _dim || data.GetNodalValues().empty()) throw std::invalid_argument("Prepared weights require the matching native nodal element record.");
       const CutFemLevelSetData* previous = _activePreparedData;
       _activePreparedData = &data;
-      try { GetNodalWeightPair(data.GetNodalValues(),positive,surface,absolute,relative,referenceSurface,rules,coordinates,inverseSurface,normalComponent); }
+      try { GetNodalWeightPair(data.GetNodalValues(),positive,surface,absolute,relative,referenceSurface,rules,coordinates,inverseSurface,normalComponent,shared); }
       catch(...) { _activePreparedData = previous; throw; }
       _activePreparedData = previous;
     }
@@ -201,23 +289,39 @@ class CutFemWeight_LS {
       if(_qM != 0) { coefficient[1][0] = -1; coefficient[1][1] = 2; }
       for(unsigned n = 2; n <= _qM; ++n) for(unsigned k = 0; k <= n; ++k) coefficient[n][k] = ((2U*n-1U)*(2*(k == 0 ? boost::multiprecision::cpp_bin_float_oct(0) : coefficient[n-1U][k-1U])-coefficient[n-1U][k])-(n-1U)*coefficient[n-2U][k])/n;
       _momentToWeight.resize(_gn,_L);
+      std::map<double,std::vector<boost::multiprecision::cpp_bin_float_oct>> legendre;
+      std::vector<boost::multiprecision::cpp_bin_float_oct> lineValues;
+      std::vector<boost::multiprecision::cpp_bin_float_oct> row(_L);
       for(unsigned ig = 0; ig < _gn; ++ig) {
-        std::vector<std::vector<boost::multiprecision::cpp_bin_float_oct>> polynomials(_dim,std::vector<boost::multiprecision::cpp_bin_float_oct>(_qM+1U,1));
+        std::array<const std::vector<boost::multiprecision::cpp_bin_float_oct>*,3> polynomials;
         for(unsigned d = 0; d < _dim; ++d) {
-          const boost::multiprecision::cpp_bin_float_oct point(_gauss.GetGaussCoordinatePointer(d)[ig]);
-          if(_qM != 0) polynomials[d][1] = point;
-          for(unsigned n = 2; n <= _qM; ++n) polynomials[d][n] = ((2U*n-1U)*point*polynomials[d][n-1U]-(n-1U)*polynomials[d][n-2U])/n;
+          const double node = _gauss.GetGaussCoordinatePointer(d)[ig];
+          std::vector<boost::multiprecision::cpp_bin_float_oct>& values = _dim == 1 ? lineValues : legendre[node];
+          if(_dim == 1 || values.empty()) {
+            const boost::multiprecision::cpp_bin_float_oct point(node);
+            values.resize(_qM+1U,1);
+            if(_qM != 0) values[1] = point;
+            for(unsigned n = 2; n <= _qM; ++n) values[n] = ((2U*n-1U)*point*values[n-1U]-(n-1U)*values[n-2U])/n;
+            for(unsigned n = 1; n <= _qM; ++n) values[n] *= 2U*n+1U;
+          }
+          polynomials[d] = &values;
         }
-        std::vector<boost::multiprecision::cpp_bin_float_oct> row(_L,0);
-        for(unsigned i = 0; i <= _qM; ++i) for(unsigned j = 0; j <= (_dim > 1 ? _qM-i : 0U); ++j) for(unsigned k = 0; k <= (_dim > 2 ? _qM-i-j : 0U); ++k) {
-          boost::multiprecision::cpp_bin_float_oct value = (2U*i+1U)*polynomials[0][i];
-          if(_dim > 1) value *= (2U*j+1U)*polynomials[1][j];
-          if(_dim > 2) value *= (2U*k+1U)*polynomials[2][k];
-          for(unsigned a = 0; a <= i; ++a) for(unsigned b = 0; b <= j; ++b) for(unsigned c = 0; c <= k; ++c) {
-            boost::multiprecision::cpp_bin_float_oct term = value*coefficient[i][a];
-            if(_dim > 1) term *= coefficient[j][b];
-            if(_dim > 2) term *= coefficient[k][c];
-            row[FELevelSetMoments::UnitMomentIndex(_dim,a,b,c)] += term;
+        std::fill(row.begin(),row.end(),0);
+        if(_dim == 1) {
+          for(unsigned i = 0; i <= _qM; ++i) for(unsigned a = 0; a <= i; ++a) row[a] += (*polynomials[0])[i]*coefficient[i][a];
+        }
+        else for(unsigned i = 0; i <= _qM; ++i) for(unsigned j = 0; j <= _qM-i; ++j) {
+          const boost::multiprecision::cpp_bin_float_oct xy = (*polynomials[0])[i]*(*polynomials[1])[j];
+          for(unsigned k = 0; k <= (_dim > 2 ? _qM-i-j : 0U); ++k) {
+            boost::multiprecision::cpp_bin_float_oct value = xy;
+            if(_dim > 2) value *= (*polynomials[2])[k];
+            for(unsigned a = 0; a <= i; ++a) {
+              const boost::multiprecision::cpp_bin_float_oct first = value*coefficient[i][a];
+              for(unsigned b = 0; b <= j; ++b) {
+                const boost::multiprecision::cpp_bin_float_oct second = first*coefficient[j][b];
+                for(unsigned c = 0; c <= k; ++c) row[FELevelSetMoments::UnitMomentIndex(_dim,a,b,c)] += _dim > 2 ? second*coefficient[k][c] : second;
+              }
+            }
           }
         }
         for(unsigned n = 0; n < _L; ++n) _momentToWeight(ig,n) = static_cast<TypeA>(row[n]);
@@ -233,13 +337,13 @@ class CutFemWeight_LS {
       std::vector<boost::multiprecision::cpp_bin_float_oct> x(_dim);
       std::vector<std::vector<boost::multiprecision::cpp_bin_float_oct>> powers(_dim, std::vector<boost::multiprecision::cpp_bin_float_oct>(_qM + 1U, 1));
       _momentToWeight.resize(_gn, _L);
+      std::vector<boost::multiprecision::cpp_bin_float_oct> basis(_L);
       for(unsigned ig = 0; ig < _gn; ++ig) {
         for(unsigned d = 0; d < _dim; ++d) x[d] = _geomElemType == WEDGE && d == 2 ? (boost::multiprecision::cpp_bin_float_oct(xgp[d][ig])+1)/2 : boost::multiprecision::cpp_bin_float_oct(xgp[d][ig]);
         for(unsigned d = 0; d < _dim; ++d) {
           for(unsigned i = 1; i <= _qM; ++i) powers[d][i] = powers[d][i - 1U] * x[d];
         }
         unsigned index = 0;
-        std::vector<boost::multiprecision::cpp_bin_float_oct> basis(_L, 0);
         for(unsigned q = 0; q <= _qM; ++q) {
           if(_dim == 1) basis[index++] = powers[0][q];
           else {
@@ -263,15 +367,37 @@ class CutFemWeight_LS {
       }
     }
 
-    void GetNodalWeightPair(const std::vector<double>& nodalValues, std::vector<TypeIO>& positiveWeight, std::vector<TypeIO>& deltaWeight, double absoluteTolerance, double relativeTolerance, bool referenceSurface, const FELevelSetMoments::OuterQuadratureRules& rules, const std::vector<std::vector<double>>* geometryCoordinates = nullptr, bool inverseSurface = false, int normalComponent = -1) {
-      const char* geometryNames[6] = {"HEX27","TET15","WEDGE21","QUAD9","TRI7","LINE3"};
-      FELevelSetMoments::QuadratureWarningScope warningScope(std::string(geometryNames[static_cast<unsigned>(_geomElemType)])+" q="+std::to_string(_qM)+(inverseSurface ? " tangential surface" : (referenceSurface ? " surface" : " delta")));
+    bool SameNodalInput(const std::vector<double>& nodes, const std::vector<std::vector<double>>* coordinates, double absolute, double relative, const FELevelSetMoments::OuterQuadratureRules& rules) const {
+      return _nodalWeightCacheValid && absolute == _nodalAbsoluteTolerance && relative == _nodalRelativeTolerance && _cachedOuterQuadratureRules.SameAs(rules) && nodes == _nodalValues && (coordinates == nullptr ? _nodalGeometryCoordinates.empty() : _nodalGeometryCoordinates == *coordinates);
+    }
+
+    void StoreNodalInput(const std::vector<double>& nodes, const std::vector<std::vector<double>>* coordinates, double absolute, double relative, const FELevelSetMoments::OuterQuadratureRules& rules) {
+      _cachedOuterQuadratureRules = rules;
+      _nodalValues = nodes;
+      if(coordinates == nullptr) _nodalGeometryCoordinates.clear(); else _nodalGeometryCoordinates = *coordinates;
+      _nodalAbsoluteTolerance = absolute;
+      _nodalRelativeTolerance = relative;
+    }
+
+    void GetNodalWeightPair(const std::vector<double>& nodalValues, std::vector<TypeIO>& positiveWeight, std::vector<TypeIO>& deltaWeight, double absoluteTolerance, double relativeTolerance, bool referenceSurface, const FELevelSetMoments::OuterQuadratureRules& rules, const std::vector<std::vector<double>>* geometryCoordinates = nullptr, bool inverseSurface = false, int normalComponent = -1, FELevelSetMoments::SharedSurfaceSlices* shared = nullptr) {
+      const char* geometryNames[6] = {"HEX","TET","WEDGE","QUAD","TRI","LINE"};
+      FELevelSetMoments::QuadratureWarningScope warningScope(std::string(geometryNames[static_cast<unsigned>(_geomElemType)])+std::to_string(nodalValues.size())+" q="+std::to_string(_qM)+(inverseSurface ? " tangential surface" : (referenceSurface ? " surface" : " delta")));
       rules.Validate();
       if(&positiveWeight == &deltaWeight) throw std::invalid_argument("Heaviside and delta weights require distinct output vectors.");
       if(!(absoluteTolerance > 0.) || !(relativeTolerance >= 0.) || !std::isfinite(absoluteTolerance) || !std::isfinite(relativeTolerance)) throw std::invalid_argument("Invalid nodal integration tolerance.");
-      if(geometryCoordinates != nullptr) FELevelSetMoments::ValidateSurfaceGeometryCoordinates(*geometryCoordinates, _dim, _geomElemType == LINE ? 3U : (_geomElemType == TRI ? 7U : (_geomElemType == QUAD ? 9U : (_geomElemType == TET ? 15U : (_geomElemType == WEDGE ? 21U : 27U)))));
-      const bool sameGeometry = geometryCoordinates == nullptr ? _nodalGeometryCoordinates.empty() : _nodalGeometryCoordinates == *geometryCoordinates;
-      const bool sameInput = _nodalWeightCacheValid && _cachedOuterQuadratureRules.SameAs(rules) && sameGeometry && nodalValues == _nodalValues && absoluteTolerance == _nodalAbsoluteTolerance && relativeTolerance == _nodalRelativeTolerance;
+      if(_spatialFallbackEnabled && inverseSurface && shared == nullptr && geometryCoordinates != nullptr) {
+        if(_activePreparedData == nullptr) _preparedData.Reset(_geomElemType,nodalValues,_maximumCertificationDepth);
+        GetBoundedSpatialWeights(_activePreparedData == nullptr ? _preparedData : *_activePreparedData,*geometryCoordinates,positiveWeight,&deltaWeight,nullptr,absoluteTolerance,relativeTolerance,rules);
+        return;
+      }
+      if(_cachedFixedSpatial) ClearCache();
+      FELevelSetMoments::SharedSurfaceSlices localPair;
+      if(shared == nullptr && inverseSurface && normalComponent == -1 && _dim == 3 && (_geomElemType == HEX || nodalValues.size() < CutFemLevelSetData::NodalCount(_geomElemType,SECOND)) && _integrationDirection == 0) {
+        localPair.surfaceBlocks = 2U;
+        shared = &localPair;
+      }
+      const bool sameInput = SameNodalInput(nodalValues,geometryCoordinates,absoluteTolerance,relativeTolerance,rules);
+      if(shared != nullptr && shared->surfaceBlocks != 0 && sameInput) for(unsigned m = 2; m < _nodalDeltaWeightCache.size(); ++m) if(!_nodalDeltaWeightCache[m].empty()) shared->surfaceBlocks &= ~(1U<<(m-1));
       const unsigned mode = normalComponent >= 0 ? 3U+static_cast<unsigned>(normalComponent) : (inverseSurface ? 2U : (referenceSurface ? 1U : 0U));
       if(sameInput && !_nodalDeltaWeightCache[mode].empty()) {
         positiveWeight = _nodalPositiveWeight;
@@ -283,28 +409,31 @@ class CutFemWeight_LS {
       const bool reusePositive = sameInput && _dim == 3 && (!scaledPositive || _nodalPositiveScaled);
       if(!sameInput) for(unsigned cachedMode = 0; cachedMode < _nodalDeltaWeightCache.size(); ++cachedMode) _nodalDeltaWeightCache[cachedMode].clear();
       _nodalWeightCacheValid = false;
-      IntegrateNodalMomentPair(nodalValues,absoluteTolerance,relativeTolerance,referenceSurface,rules,geometryCoordinates,inverseSurface,normalComponent,!reusePositive);
-      _cachedOuterQuadratureRules = rules;
-      _nodalValues = nodalValues;
-      if(geometryCoordinates == nullptr) _nodalGeometryCoordinates.clear();
-      else _nodalGeometryCoordinates = *geometryCoordinates;
-      _nodalAbsoluteTolerance = absoluteTolerance;
-      _nodalRelativeTolerance = relativeTolerance;
+      IntegrateNodalMomentPair(nodalValues,absoluteTolerance,relativeTolerance,referenceSurface,rules,geometryCoordinates,inverseSurface,normalComponent,!reusePositive,shared);
+      if(!sameInput) StoreNodalInput(nodalValues,geometryCoordinates,absoluteTolerance,relativeTolerance,rules);
       EvaluateMomentWeightPair(positiveWeight,deltaWeight,reusePositive,absoluteTolerance,relativeTolerance);
-      _nodalPositiveWeight = positiveWeight;
-      if(!reusePositive) _nodalPositiveScaled = scaledPositive;
+      if(!reusePositive) { _nodalPositiveWeight = positiveWeight; _nodalPositiveScaled = scaledPositive; }
       _nodalDeltaWeightCache[mode] = deltaWeight;
       _nodalWeightCacheValid = true;
     }
 
-    void IntegrateNodalMomentPair(const std::vector<double>& nodalValues, double absoluteTolerance, double relativeTolerance, bool referenceSurface, const FELevelSetMoments::OuterQuadratureRules& rules, const std::vector<std::vector<double>>* geometryCoordinates = nullptr, bool inverseSurface = false, int normalComponent = -1, bool computePositive = true) {
+    void IntegrateNodalMomentPair(const std::vector<double>& nodalValues, double absoluteTolerance, double relativeTolerance, bool referenceSurface, const FELevelSetMoments::OuterQuadratureRules& rules, const std::vector<std::vector<double>>* geometryCoordinates = nullptr, bool inverseSurface = false, int normalComponent = -1, bool computePositive = true, FELevelSetMoments::SharedSurfaceSlices* shared = nullptr) {
       if(_activePreparedData == nullptr) _preparedData.Reset(_geomElemType,nodalValues,_maximumCertificationDepth);
       const CutFemLevelSetData& data = _activePreparedData == nullptr ? _preparedData : *_activePreparedData;
       const bool tensor = _geomElemType == LINE || _geomElemType == QUAD || _geomElemType == HEX;
       const long double measureScale = data.GetUnitToReferenceMeasureScale();
       const long double surfaceFactor = normalComponent >= 0 ? 1.0L : (geometryCoordinates != nullptr ? (inverseSurface ? measureScale : 1/measureScale) : (referenceSurface && tensor ? 0.5L : 1.0L));
       if(inverseSurface) absoluteTolerance /= measureScale*measureScale;
+      if((_geomElemType == TRI || _geomElemType == TET) && nodalValues.size() < CutFemLevelSetData::NodalCount(_geomElemType,SECOND) && _integrationDirection == 0 && _directionValidation != 2) {
+        std::vector<long double> positive, delta;
+        if(FELevelSetMoments::AffineSimplexMoments(data,_qM,geometryCoordinates,referenceSurface,inverseSurface,normalComponent,absoluteTolerance,relativeTolerance,_preparedWorkspace,positive,delta)) {
+          for(unsigned n = 0; n < _L; ++n) { if(computePositive) _fPair(n,0) = static_cast<TypeA>(positive[n]); _fPair(n,1) = static_cast<TypeA>(surfaceFactor*delta[n]); }
+          _haveIntegratedMoments = true;
+          return;
+        }
+      }
       if(_geomElemType == LINE) {
+        if(geometryCoordinates != nullptr) FELevelSetMoments::PrepareGeometry(data,*geometryCoordinates,_preparedWorkspace);
         std::vector<long double> values, errors;
         FELevelSetMoments::IntegrateLine(data,_qM,referenceSurface,inverseSurface,values,errors,computePositive);
         FELevelSetMoments::CheckQuadratureTolerance("Prepared LINE moments","moment error exceeds requested tolerance",values,errors,absoluteTolerance,absoluteTolerance,relativeTolerance);
@@ -320,9 +449,61 @@ class CutFemWeight_LS {
         return;
       }
       std::vector<long double> values, errors;
-      FELevelSetMoments::IntegrateSpatial(data,_qM,absoluteTolerance,relativeTolerance,referenceSurface,geometryCoordinates,_integrationDirection,_directionValidation,rules,inverseSurface,normalComponent,computePositive,_preparedWorkspace,values,errors);
+      FELevelSetMoments::IntegrateSpatial(data,_qM,absoluteTolerance,relativeTolerance,referenceSurface,geometryCoordinates,_integrationDirection,_directionValidation,rules,inverseSurface,normalComponent,computePositive,_preparedWorkspace,values,errors,shared);
       for(unsigned n = 0; n < _L; ++n) { if(computePositive) _fPair(n,0) = static_cast<TypeA>(values[n]); _fPair(n,1) = static_cast<TypeA>(surfaceFactor*values[_L+n]); }
       _haveIntegratedMoments = true;
+    }
+
+    static bool SplitCoefficient(const TypeA& value, std::array<double,2>& parts) {
+      parts[0] = static_cast<double>(value);
+      if(parts[0] == 0) { parts[1] = 0; return value == 0; }
+      if(!(std::abs(parts[0]) >= std::ldexp(1.0,-400) && std::abs(parts[0]) <= std::ldexp(1.0,400))) return false;
+      parts[1] = static_cast<double>(value-static_cast<TypeA>(parts[0]));
+      return true;
+    }
+
+    bool PrepareSplitFit(bool reusePositive, std::array<std::vector<std::array<double,2>>,2>& moments) {
+#if defined(__FAST_MATH__) || FLT_EVAL_METHOD != 0
+      return false;
+#endif
+      if(!std::is_same<TypeIO,double>::value || std::numeric_limits<TypeA>::radix != 2 || std::numeric_limits<TypeA>::digits < 106 || std::numeric_limits<TypeA>::max_exponent <= 1024 || std::numeric_limits<TypeA>::min_exponent >= -1024 || !std::numeric_limits<double>::is_iec559 || std::fegetround() != FE_TONEAREST) return false;
+      if(!_splitFitPrepared) {
+        _splitFit.resize(_momentToWeight.size());
+        for(unsigned n = 0; n < _splitFit.size(); ++n) if(!SplitCoefficient(_momentToWeight.data()[n],_splitFit[n])) { _splitFit.clear(); break; }
+        _splitFitPrepared = true;
+      }
+      if(_splitFit.empty()) return false;
+      for(unsigned component = reusePositive ? 1 : 0; component < 2; ++component) {
+        moments[component].resize(_L);
+        for(unsigned i = 0; i < _L; ++i) if(!SplitCoefficient(_fPair(i,component),moments[component][i])) return false;
+      }
+      return true;
+    }
+
+    static double SumResidual(double a, double b, double sum) {
+      const double z = sum-a;
+      return (a-(sum-z))+(b-z);
+    }
+
+    // Certify the rounded double only when the split-dot and original compensated algebra lie in the same rounding interval.
+    bool RoundedFit(const std::array<double,2>* row, const std::vector<std::array<double,2>>& moments, double errorFactor, TypeIO& weight) const {
+      double sum = 0, correction = 0, magnitude = 0;
+      for(unsigned i = 0; i < _L; ++i) {
+        const double a = row[i][0], b = moments[i][0];
+        const volatile double roundedProduct = a*b;
+        const double product = roundedProduct, next = sum+product;
+        const double remainder = std::fma(a,b,-product)+SumResidual(sum,product,next);
+        correction += remainder+(a*moments[i][1]+row[i][1]*b);
+        magnitude += std::abs(product);
+        sum = next;
+      }
+      if(magnitude == 0) { weight = 0; return true; }
+      const double rounded = sum+correction, residual = SumResidual(sum,correction,rounded);
+      if(rounded == 0 || !std::isfinite(rounded)) return false;
+      const double halfGap = 0.5*std::min(rounded-std::nextafter(rounded,-std::numeric_limits<double>::infinity()),std::nextafter(rounded,std::numeric_limits<double>::infinity())-rounded);
+      if(!(std::abs(residual)+magnitude*errorFactor < halfGap)) return false;
+      weight = static_cast<TypeIO>(rounded);
+      return true;
     }
 
     void EvaluateMomentWeightPair(std::vector<TypeIO>& positiveWeight, std::vector<TypeIO>& deltaWeight, bool reusePositive = false, double absoluteTolerance = 0, double relativeTolerance = 0) {
@@ -331,27 +512,36 @@ class CutFemWeight_LS {
       const bool checkRounding = absoluteTolerance > 0 && absoluteTolerance+relativeTolerance < 8*static_cast<long double>(std::numeric_limits<TypeIO>::epsilon());
       long double positiveRounding = 0, deltaRounding = 0;
       const long double measureScale = _geomElemType == LINE || _geomElemType == QUAD || _geomElemType == HEX ? static_cast<long double>(1U<<_dim) : (_geomElemType == WEDGE ? 2 : 1);
+      std::array<std::vector<std::array<double,2>>,2> splitMoments;
+      const bool split = !checkRounding && PrepareSplitFit(reusePositive,splitMoments);
+      const double epsilon = std::numeric_limits<double>::epsilon(), steps = _L+1.0;
+      const double errorFactor = split ? 64*steps*steps*epsilon*epsilon+16*steps*static_cast<double>(std::numeric_limits<TypeA>::epsilon()) : 0;
       for(unsigned ig = 0; ig < _gn; ++ig) {
+        const bool haveDelta = split && RoundedFit(_splitFit.data()+ig*_L,splitMoments[1],errorFactor,deltaResult[ig]);
+        const bool havePositive = reusePositive || (split && RoundedFit(_splitFit.data()+ig*_L,splitMoments[0],errorFactor,positiveResult[ig]));
+        if(haveDelta && havePositive) continue;
         const TypeA* basisRow = _momentToWeight.data()+ig*_L;
         TypeA positive = 0.;
         TypeA delta = 0.;
         TypeA positiveCorrection = 0.;
         TypeA deltaCorrection = 0.;
         for(unsigned i = 0; i < _L; ++i) {
-          const TypeA deltaTerm = basisRow[i]*_fPair(i,1)-deltaCorrection;
-          const TypeA deltaNext = delta+deltaTerm;
-          deltaCorrection = (deltaNext-delta)-deltaTerm;
-          delta = deltaNext;
-          if(!reusePositive) {
+          if(!haveDelta) {
+            const TypeA deltaTerm = basisRow[i]*_fPair(i,1)-deltaCorrection;
+            const TypeA deltaNext = delta+deltaTerm;
+            deltaCorrection = (deltaNext-delta)-deltaTerm;
+            delta = deltaNext;
+          }
+          if(!havePositive) {
             const TypeA positiveTerm = basisRow[i]*_fPair(i,0)-positiveCorrection;
             const TypeA positiveNext = positive+positiveTerm;
             positiveCorrection = (positiveNext-positive)-positiveTerm;
             positive = positiveNext;
           }
         }
-        if(!reusePositive) positiveResult[ig] = static_cast<TypeIO>(positive);
-        deltaResult[ig] = static_cast<TypeIO>(delta);
-        if(!Eigen::numext::isfinite(positiveResult[ig]) || !Eigen::numext::isfinite(deltaResult[ig])) throw std::overflow_error("A level-set quadrature correction exceeds the output range.");
+        if(!havePositive) positiveResult[ig] = static_cast<TypeIO>(positive);
+        if(!haveDelta) deltaResult[ig] = static_cast<TypeIO>(delta);
+        if((!reusePositive && !Eigen::numext::isfinite(positiveResult[ig])) || !Eigen::numext::isfinite(deltaResult[ig])) throw std::overflow_error("A level-set quadrature correction exceeds the output range.");
         if(checkRounding) {
           const long double weight = std::abs(GetGaussWeightPointer()[ig])/measureScale;
           deltaRounding += weight*std::abs(static_cast<long double>(delta-static_cast<TypeA>(deltaResult[ig])));
@@ -373,6 +563,10 @@ class CutFemWeight_LS {
     bool _haveIntegratedMoments = false;
     FELevelSetMoments::PreparedMomentWorkspace _preparedWorkspace;
     unsigned _maximumCertificationDepth = 1;
+    bool _spatialFallbackEnabled = false, _cachedFixedSpatial = false;
+    unsigned _spatialAdaptiveLimit = 50000;
+    FELevelSetMoments::HexFallbackWork _lastFallbackWork;
+    std::vector<long double> _fixedPowers;
 
     const GeomElType _geomElemType;
     const unsigned _qM;
@@ -382,6 +576,8 @@ class CutFemWeight_LS {
     unsigned _L;
     Eigen::Matrix<TypeA, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor> _momentToWeight;
     Eigen::Matrix<TypeA, Eigen::Dynamic, 2> _fPair;
+    bool _splitFitPrepared = false;
+    std::vector<std::array<double,2>> _splitFit;
     FELevelSetMoments::OuterQuadratureRules _outerQuadratureRules;
     FELevelSetMoments::OuterQuadratureRules _cachedOuterQuadratureRules;
     unsigned _directionValidation = 1;

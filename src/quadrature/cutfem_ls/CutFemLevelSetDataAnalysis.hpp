@@ -11,6 +11,7 @@ inline void CutFemLevelSetData::InvalidateAnalysis() {
   _graphWeakReady.fill(false);
   _zeroFiberReady.fill(false);
   _projectionReady.fill(false);
+  _completeLowerGraph.fill(-1);
 }
 
 inline std::array<long double,2> CutFemLevelSetData::CompensatedAdd(const std::array<long double,2>& first, const std::array<long double,2>& second) {
@@ -49,11 +50,13 @@ inline long double CutFemLevelSetData::QuadraticDiscriminant(const std::array<st
   return value[0]+value[1];
 }
 
-inline unsigned CutFemLevelSetData::SolveQuadratic(long double a, long double b, long double c, long double discriminant, std::array<long double,2>& roots) {
+inline unsigned CutFemLevelSetData::SolveQuadratic(long double a, long double b, long double c, long double discriminant, std::array<long double,2>& roots, long double& slope) {
+  slope = a == 0 ? b : 0;
   if(a == 0) { if(b == 0) return 0; roots[0] = -c/b; return 1; }
   if(discriminant < 0) return 0;
   if(discriminant == 0) { roots[0] = -b/(2*a); return 1; }
-  const long double q = -0.5L*(b+std::copysign(std::sqrt(discriminant),b));
+  slope = std::sqrt(discriminant);
+  const long double q = -0.5L*(b+std::copysign(slope,b));
   roots = {q/a,c/q};
   if(roots[1] < roots[0]) std::swap(roots[0],roots[1]);
   return 2;
@@ -76,11 +79,11 @@ inline void CutFemLevelSetData::EnsureCompensatedSource() const {
   EnsureSource();
   if(_source->compensatedReady) return;
   if(_source->nodes != 0) {
-    static const std::array<std::array<std::array<long double,27>,27>,6> tables = BuildInterpolationTables();
+    const std::array<std::array<long double,27>,27>& basis = NodalBasis(_source->geometry,_source->nodes);
     const unsigned count = PolynomialSize(_source->dimension,2);
     for(unsigned power = 0; power < count; ++power) {
       std::array<long double,2> coefficient = {0,0};
-      for(unsigned node = 0; node < _source->nodes; ++node) coefficient = CompensatedAdd(coefficient,CompensatedMultiply(_source->GetNodal(node),{tables[static_cast<unsigned>(_source->geometry)][node][power],0}));
+      for(unsigned node = 0; node < _source->nodes; ++node) if(basis[node][power] != 0) coefficient = CompensatedAdd(coefficient,CompensatedMultiply(_source->GetNodal(node),{basis[node][power],0}));
       _source->power[power] = coefficient[0];
       _source->tail[power] = coefficient[1];
     }
@@ -128,7 +131,7 @@ inline std::array<long double,2> CutFemLevelSetData::CompensatedSourceValueAt(co
   EnsureSource();
   std::array<std::array<long double,2>,3> point;
   MapCompensatedSourceCoordinates(coordinate,point,nullptr,0);
-  if(_source && _source->nodes != 0 && (_source->geometry == LINE || _source->geometry == QUAD || _source->geometry == HEX)) {
+  if(_source && _source->nodes == NodeCount(_source->geometry) && (_source->geometry == LINE || _source->geometry == QUAD || _source->geometry == HEX)) {
     const std::vector<std::array<long double,3>>& nodes = ReferenceNodes(_source->geometry);
     std::array<std::array<std::array<long double,2>,3>,3> factors;
     for(unsigned axis = 0; axis < _source->dimension; ++axis) {
@@ -200,7 +203,8 @@ inline const CutFemLevelSetData::LineAnalysis& CutFemLevelSetData::GetLineAnalys
   if(!_lineAnalysis || !_lineAnalysis.unique()) _lineAnalysis = std::make_shared<LineAnalysis>();
   *_lineAnalysis = LineAnalysis();
   std::array<std::array<long double,2>,3> coefficient = {{{_power[0]/_normalization,0},{_power[1]/_normalization,0},{_power[2]/_normalization,0}}};
-  if(_root) GetCompensatedLineCoefficients(coefficient);
+  if(_root && _family != FIRST) GetCompensatedLineCoefficients(coefficient);
+  if(_root && _family == FIRST) coefficient[1] = CompensatedAdd({_nodalValues[1]/_normalization,0},{-_nodalValues[0]/_normalization,0});
   long double a = coefficient[2][0], b = coefficient[1][0], c = coefficient[0][0];
   const long double square = b*b, product = 4*a*c;
   long double discriminant = _root ? QuadraticDiscriminant(coefficient) : square-product;
@@ -223,7 +227,7 @@ inline const CutFemLevelSetData::LineAnalysis& CutFemLevelSetData::GetLineAnalys
     const std::array<long double,2> exact = CompensatedAdd(CompensatedMultiply(slope,slope),CompensatedMultiply({-4,0},CompensatedMultiply(coefficient[2],midpoint)));
     discriminant = exact[0]+exact[1];
   }
-  if(_root) {
+  if(_root && _family != FIRST) {
     const std::array<long double,2> midpoint = {_nodalValues[2]/_normalization,0}, slope = CompensatedAdd({_nodalValues[1]/_normalization,0},{-_nodalValues[0]/_normalization,0});
     const std::array<long double,2> exact = CompensatedAdd(CompensatedMultiply(slope,slope),CompensatedMultiply({-4,0},CompensatedMultiply(coefficient[2],midpoint)));
     discriminant = exact[0]+exact[1];
@@ -240,12 +244,12 @@ inline const CutFemLevelSetData::LineAnalysis& CutFemLevelSetData::GetLineAnalys
   _lineAnalysis->identicallyZero = a == 0 && b == 0 && c == 0;
   if(!_lineAnalysis->identicallyZero) {
     std::array<long double,2> candidates;
-    const unsigned count = SolveQuadratic(a,b,c,discriminant,candidates);
+    long double slope;
+    const unsigned count = SolveQuadratic(a,b,c,discriminant,candidates,slope);
     if(count != 0 && _zeroBoundaryMask != 0) {
       if(_zeroBoundaryMask == 3 && count == 2) { candidates[0] = 0; candidates[1] = 1; }
       else { const long double endpoint = (_zeroBoundaryMask&1U) != 0 ? 0 : 1; unsigned nearest = 0; for(unsigned n = 1; n < count; ++n) if(std::abs(candidates[n]-endpoint) < std::abs(candidates[nearest]-endpoint)) nearest = n; candidates[nearest] = endpoint; }
     }
-    const long double slope = a == 0 ? b : (discriminant > 0 ? std::sqrt(discriminant) : 0);
     const long double padding = 64*std::numeric_limits<long double>::epsilon();
     for(unsigned n = 0; n < count; ++n) if(std::isfinite(candidates[n]) && candidates[n] >= -padding && candidates[n] <= 1+padding) {
       LineRoot& root = _lineAnalysis->roots[_lineAnalysis->rootCount++];
@@ -306,15 +310,23 @@ inline const CutFemLevelSetData::FiberProjection& CutFemLevelSetData::GetFiberPr
   projection.dimension = _dimension-1;
   const unsigned size = PolynomialSize(projection.dimension,2);
   for(std::vector<long double>& coefficient : projection.coefficients) coefficient.assign(size,0);
-  for(unsigned n = 0; n < _power.size(); ++n) {
+  if(_family != SECOND) {
+    for(const std::array<unsigned,4>& row : GetLowerSpace(_geometry,_family).fibers[axis]) for(unsigned exponent = 0; exponent <= row[3]; ++exponent) projection.coefficients[exponent][row[0]] = _power[row[1]+exponent*row[2]]/_normalization;
+  }
+  else for(unsigned n = 0; n < _power.size(); ++n) {
     const std::array<unsigned,3> source = PowerExponents(n,_dimension,2);
     std::array<unsigned,3> target = {0,0,0};
     unsigned next = 0;
     for(unsigned direction = 0; direction < _dimension; ++direction) if(direction != axis) target[next++] = source[direction];
     projection.coefficients[source[axis]][PowerIndex(target,projection.dimension,2)] = _power[n]/_normalization;
   }
+  if(projection.dimension == 1) {
+    projection.lineCoefficientNorms.fill(0);
+    for(unsigned power = 0; power < 3; ++power) for(long double value : projection.coefficients[power]) projection.lineCoefficientNorms[power] += std::abs(value);
+  }
   projection.discriminant.assign(PolynomialSize(projection.dimension,4),0);
   for(unsigned i = 0; i < size; ++i) for(unsigned j = 0; j < size; ++j) {
+    if((projection.coefficients[1][i] == 0 || projection.coefficients[1][j] == 0) && (projection.coefficients[2][i] == 0 || projection.coefficients[0][j] == 0)) continue;
     std::array<unsigned,3> index = PowerExponents(i,projection.dimension,2);
     const std::array<unsigned,3> second = PowerExponents(j,projection.dimension,2);
     for(unsigned direction = 0; direction < projection.dimension; ++direction) index[direction] += second[direction];
@@ -338,10 +350,14 @@ inline long double CutFemLevelSetData::EvaluateFiberDiscriminant(unsigned axis, 
 inline bool CutFemLevelSetData::GetLocalFiberCoefficients(unsigned axis, long double coordinate, std::array<std::array<long double,2>,3>& coefficient) const {
   const FiberProjection& projection = GetFiberProjection(axis);
   if(projection.dimension != 1 || !std::isfinite(coordinate) || coordinate < 0 || coordinate > 1) throw std::invalid_argument("A local fiber requires a planar unit coordinate.");
-  for(unsigned power = 0; power < 3; ++power) coefficient[power] = {EvaluateQuadratic(projection.coefficients[power].data(),1,coordinate),0};
+  if(_family == FIRST) {
+    coefficient[2] = {0,0};
+    for(unsigned power = 0; power <= 1; ++power) coefficient[power] = {projection.coefficients[power][0]+coordinate*projection.coefficients[power][1],0};
+  }
+  else for(unsigned power = 0; power < 3; ++power) coefficient[power] = {EvaluateQuadratic(projection.coefficients[power].data(),1,coordinate),0};
   const long double square = coefficient[1][0]*coefficient[1][0], product = 4*coefficient[2][0]*coefficient[0][0];
   bool resolved = true;
-  for(unsigned power = 0; power < 3; ++power) { long double bound = 0; for(long double value : projection.coefficients[power]) bound += std::abs(value); if(bound != 0 && std::abs(coefficient[power][0]) <= 256*std::numeric_limits<long double>::epsilon()*bound) resolved = false; }
+  for(unsigned power = 0; power < 3; ++power) if(projection.lineCoefficientNorms[power] != 0 && std::abs(coefficient[power][0]) <= 256*std::numeric_limits<long double>::epsilon()*projection.lineCoefficientNorms[power]) resolved = false;
   if(resolved && (coefficient[2][0] == 0 || std::abs(square-product) > 0.000001L*(square+std::abs(product)))) return false;
   if(HasNodalPolynomialSource()) { std::array<long double,3> point = {0,0,0}; point[1-axis] = coordinate; GetCompensatedFiberCoefficients(axis,point,coefficient); return true; }
   const std::array<std::array<long double,2>,3> point = {{{coordinate,0},{0,0},{0,0}}};
@@ -361,7 +377,7 @@ inline void CutFemLevelSetData::GetLocalShiftedFiberDiscriminant(unsigned axis, 
   if(HasNodalPolynomialSource()) { GetShiftedFiberDiscriminant(axis,endpoint,coefficient); return; }
   const FiberProjection& projection = GetFiberProjection(axis);
   coefficient.fill(0);
-  for(unsigned power = 0; power < 5; ++power) for(unsigned old = power; old < 5; ++old) coefficient[power] += projection.discriminant[old]*Binomial(old,power)*Power(endpoint,old-power);
+  for(unsigned power = 1; power < 5; ++power) for(unsigned old = power; old < 5; ++old) coefficient[power] += projection.discriminant[old]*Binomial(old,power)*Power(endpoint,old-power);
   coefficient[0] = EvaluateLocalFiberDiscriminant(axis,endpoint);
 }
 
@@ -370,20 +386,21 @@ inline void CutFemLevelSetData::AnalyzeLocalFiber(unsigned axis, long double coo
   const bool compensated = GetLocalFiberCoefficients(axis,coordinate,coefficient);
   analysis = LineAnalysis();
   analysis.compensated = compensated;
-  long double a = coefficient[2][0]+coefficient[2][1], b = coefficient[1][0]+coefficient[1][1], c = coefficient[0][0]+coefficient[0][1], discriminant = QuadraticDiscriminant(coefficient);
+  long double a = coefficient[2][0]+coefficient[2][1], b = coefficient[1][0]+coefficient[1][1], c = coefficient[0][0]+coefficient[0][1];
   const long double upper = _geometry == TRI ? 1-coordinate : 1;
   const bool lowerZero = IsZeroOnBoundary(_geometry == TRI ? axis+1 : 2*axis), upperZero = IsZeroOnBoundary(_geometry == TRI ? 0U : 2*axis+1);
   if(lowerZero) c = 0;
   if(upperZero) c = -(a*upper+b)*upper;
   if(lowerZero && upperZero) { b = -a*upper; c = 0; }
-  if(lowerZero || upperZero) discriminant = b*b-4*a*c;
+  const long double discriminant = a == 0 ? 0 : (lowerZero || upperZero ? b*b-4*a*c : QuadraticDiscriminant(coefficient));
   analysis.degree = a != 0 ? 2U : (b != 0 ? 1U : 0U);
   analysis.identicallyZero = a == 0 && b == 0 && c == 0;
   if(analysis.identicallyZero) return;
   std::array<long double,2> candidates;
-  const unsigned count = SolveQuadratic(a,b,c,discriminant,candidates);
+  long double slope;
+  const unsigned count = SolveQuadratic(a,b,c,discriminant,candidates,slope);
   if(count != 0 && (lowerZero || upperZero)) { if(lowerZero && upperZero && count == 2) candidates = {0,upper}; else { const long double endpoint = lowerZero ? 0 : upper; const unsigned nearest = count == 2 && std::abs(candidates[1]-endpoint) < std::abs(candidates[0]-endpoint) ? 1U : 0U; candidates[nearest] = endpoint; } }
-  const long double padding = 64*std::numeric_limits<long double>::epsilon(), slope = a == 0 ? b : (discriminant > 0 ? std::sqrt(discriminant) : 0);
+  const long double padding = 64*std::numeric_limits<long double>::epsilon();
   for(unsigned n = 0; n < count; ++n) if(candidates[n] >= -padding && candidates[n] <= upper+padding) {
     LineRoot& root = analysis.roots[analysis.rootCount++];
     root.coordinate = std::max(0.0L,std::min(upper,candidates[n]));
@@ -491,7 +508,7 @@ inline void CutFemLevelSetData::GetShiftedFiberDiscriminant(unsigned axis, long 
   EnsureCompensatedProjection(axis);
   const FiberProjection& projection = GetFiberProjection(axis);
   coefficient.fill(0);
-  for(unsigned power = 0; power < 5; ++power) {
+  for(unsigned power = 1; power < 5; ++power) {
     std::array<long double,2> value = {0,0};
     for(unsigned old = power; old < 5; ++old) value = CompensatedAdd(value,CompensatedMultiply(projection.compensatedReady ? projection.compensatedDiscriminant[old] : std::array<long double,2>{{projection.discriminant[old],0}},{Binomial(old,power)*Power(endpoint,old-power),0}));
     coefficient[power] = value[0]+value[1];
@@ -511,15 +528,15 @@ inline int CutFemLevelSetData::ZeroFiberStatus(unsigned axis) const {
   for(unsigned power = 0; power < 3; ++power) {
     const std::vector<long double>& coefficient = projection.coefficients[power];
     if(coefficient[0] != 0 && coefficient[1] == 0 && coefficient[2] == 0) return -1;
-    long double norm = 0;
-    for(long double value : coefficient) norm += std::abs(value);
+    const long double norm = projection.lineCoefficientNorms[power];
     if(norm > largest) { selected = power; largest = norm; }
   }
   if(largest == 0) return 1;
   const std::vector<long double>& selectedCoefficient = projection.coefficients[selected];
   const std::array<std::array<long double,2>,3> polynomial = {{{selectedCoefficient[0],0},{selectedCoefficient[1],0},{selectedCoefficient[2],0}}};
   std::array<long double,2> roots;
-  const unsigned count = SolveQuadratic(selectedCoefficient[2],selectedCoefficient[1],selectedCoefficient[0],QuadraticDiscriminant(polynomial),roots);
+  long double slope;
+  const unsigned count = SolveQuadratic(selectedCoefficient[2],selectedCoefficient[1],selectedCoefficient[0],QuadraticDiscriminant(polynomial),roots,slope);
   const long double lower = 0;
   bool uncertain = false;
   const long double padding = 64*std::numeric_limits<long double>::epsilon();
@@ -543,6 +560,21 @@ inline int CutFemLevelSetData::GetZeroFiberStatus(unsigned axis) const {
   if(axis >= _dimension) throw std::out_of_range("Fiber axis exceeds the active dimension.");
   if(!_zeroFiberReady[axis]) { _zeroFiberStatus[axis] = ZeroFiberStatus(axis); _zeroFiberReady[axis] = true; }
   return _zeroFiberStatus[axis];
+}
+
+inline bool CutFemLevelSetData::HasCompleteLowerGraph(unsigned axis) const {
+  if(_family == SECOND || axis >= _dimension || (_geometry != HEX && _geometry != QUAD && !(_geometry == WEDGE && axis == 2))) return false;
+  if(_completeLowerGraph[axis] >= 0) return _completeLowerGraph[axis] != 0;
+  const std::array<long double,2> derivative = GetDerivativeBounds(axis);
+  const int sign = derivative[0] > 0 ? 1 : (derivative[1] < 0 ? -1 : 0);
+  bool spans = sign != 0;
+  for(unsigned n = 0; spans && n < _bernstein.size(); ++n) {
+    const unsigned index = _bernsteinIndices[n][axis];
+    if(index == 0) spans = -sign*_bernstein[n] > _bernsteinPadding;
+    if(index == _bernsteinOrders[axis]) spans = sign*_bernstein[n] > _bernsteinPadding;
+  }
+  _completeLowerGraph[axis] = spans ? 1 : 0;
+  return spans;
 }
 
 inline const CutFemLevelSetData::GraphCertificate& CutFemLevelSetData::GetGraphCertificate(unsigned axis) const { return PrepareGraphCertificate(axis,true); }

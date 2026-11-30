@@ -43,7 +43,19 @@ void CheckNear(long double actual, long double expected, long double tolerance, 
   }
 }
 
-std::unique_ptr<femus::basis> MakeBasis(GeomElType geometry) {
+std::unique_ptr<femus::basis> MakeBasis(GeomElType geometry, FEOrder family = SECOND) {
+  if(geometry == HEX && family == FIRST) return std::unique_ptr<femus::basis>(new femus::HexLinear);
+  if(geometry == TET && family == FIRST) return std::unique_ptr<femus::basis>(new femus::TetLinear);
+  if(geometry == WEDGE && family == FIRST) return std::unique_ptr<femus::basis>(new femus::WedgeLinear);
+  if(geometry == QUAD && family == FIRST) return std::unique_ptr<femus::basis>(new femus::QuadLinear);
+  if(geometry == TRI && family == FIRST) return std::unique_ptr<femus::basis>(new femus::TriLinear);
+  if(geometry == LINE && family == FIRST) return std::unique_ptr<femus::basis>(new femus::LineLinear);
+  if(geometry == HEX && family == SERENDIPITY) return std::unique_ptr<femus::basis>(new femus::HexQuadratic);
+  if(geometry == TET && family == SERENDIPITY) return std::unique_ptr<femus::basis>(new femus::TetQuadratic);
+  if(geometry == WEDGE && family == SERENDIPITY) return std::unique_ptr<femus::basis>(new femus::WedgeQuadratic);
+  if(geometry == QUAD && family == SERENDIPITY) return std::unique_ptr<femus::basis>(new femus::QuadQuadratic);
+  if(geometry == TRI && family == SERENDIPITY) return std::unique_ptr<femus::basis>(new femus::TriQuadratic);
+
   if(geometry == LINE) return std::unique_ptr<femus::basis>(new femus::LineBiquadratic);
   if(geometry == QUAD) return std::unique_ptr<femus::basis>(new femus::QuadBiquadratic);
   if(geometry == TRI) return std::unique_ptr<femus::basis>(new femus::TriBiquadratic);
@@ -52,16 +64,16 @@ std::unique_ptr<femus::basis> MakeBasis(GeomElType geometry) {
   return std::unique_ptr<femus::basis>(new femus::WedgeBiquadratic);
 }
 
-std::string GeometryName(GeomElType geometry) {
-  const std::string names[6] = {"HEX27", "TET15", "WEDGE21", "QUAD9", "TRI7", "LINE3"};
-  return names[static_cast<unsigned>(geometry)];
+std::string GeometryName(GeomElType geometry, FEOrder family = SECOND) {
+  const std::string names[6] = {"HEX","TET","WEDGE","QUAD","TRI","LINE"};
+  return names[static_cast<unsigned>(geometry)]+std::to_string(CutFemLevelSetData::NodalCount(geometry,family));
 }
 unsigned Dimension(GeomElType geometry) {
   return geometry == LINE ? 1U : (geometry == QUAD || geometry == TRI ? 2U : 3U);
 }
 
 bool TensorAxis(const femus::basis& basis, unsigned axis) {
-  return dynamic_cast<const femus::LineBiquadratic*>(&basis) != nullptr || dynamic_cast<const femus::QuadBiquadratic*>(&basis) != nullptr || dynamic_cast<const femus::HexBiquadratic*>(&basis) != nullptr || (dynamic_cast<const femus::WedgeBiquadratic*>(&basis) != nullptr && axis == 2);
+  return dynamic_cast<const femus::line_lag*>(&basis) != nullptr || dynamic_cast<const femus::quad_lag*>(&basis) != nullptr || dynamic_cast<const femus::hex_lag*>(&basis) != nullptr || (dynamic_cast<const femus::wedge_lag*>(&basis) != nullptr && axis == 2);
 }
 
 long double UnitNode(const femus::basis& basis, unsigned node, unsigned axis) { return TensorAxis(basis,axis) ? (basis.GetXcoarse(node)[axis]+1)/2 : basis.GetXcoarse(node)[axis]; }
@@ -87,12 +99,12 @@ long double ReferenceValue(const femus::basis& basis, const std::vector<double>&
   return derivative >= 0 && TensorAxis(basis,static_cast<unsigned>(derivative)) ? 2*result : result;
 }
 
-void TestReconstruction(unsigned cases, unsigned points, std::mt19937& random) {
+void TestReconstruction(unsigned cases, unsigned points, std::mt19937& random, FEOrder family = SECOND) {
   const GeomElType elements[6] = {LINE, QUAD, TRI, HEX, TET, WEDGE};
   std::uniform_real_distribution<double> value(-2, 2);
   for(GeomElType geometry : elements) {
-    currentCheck = "reconstruction " + GeometryName(geometry);
-    std::unique_ptr<femus::basis> basis = MakeBasis(geometry);
+    currentCheck = "reconstruction " + GeometryName(geometry,family);
+    std::unique_ptr<femus::basis> basis = MakeBasis(geometry,family);
     for(unsigned test = 0; test < cases; ++test) {
       std::vector<double> nodal(basis->_nc);
       for(double& coefficient : nodal) coefficient = value(random);
@@ -136,12 +148,12 @@ void TestReconstruction(unsigned cases, unsigned points, std::mt19937& random) {
   }
 }
 
-void TestRestrictions(unsigned cases, unsigned points, std::mt19937& random) {
+void TestRestrictions(unsigned cases, unsigned points, std::mt19937& random, FEOrder family = SECOND) {
   const GeomElType elements[5] = {QUAD, TRI, HEX, TET, WEDGE};
   std::uniform_real_distribution<double> value(-1, 1), position(0.02, 0.98);
   for(GeomElType geometry : elements) {
-    currentCheck = "restriction " + GeometryName(geometry);
-    std::unique_ptr<femus::basis> basis = MakeBasis(geometry);
+    currentCheck = "restriction " + GeometryName(geometry,family);
+    std::unique_ptr<femus::basis> basis = MakeBasis(geometry,family);
     for(unsigned test = 0; test < cases; ++test) {
       std::vector<double> nodal(basis->_nc);
       for(double& coefficient : nodal) coefficient = value(random);
@@ -207,12 +219,19 @@ long double ReferenceSecondDerivative(const femus::basis& basis, const std::vect
   return result*(TensorAxis(basis,first) ? 2 : 1)*(TensorAxis(basis,second) ? 2 : 1);
 }
 
-void TestSecondDerivatives(unsigned cases, std::mt19937& random) {
+long double LinearFamilySecondDerivative(const femus::basis& basis, const std::vector<double>& nodal, const std::vector<long double>& point, unsigned first, unsigned second) {
+  std::vector<long double> low = point, high = point;
+  low[second] = 0;
+  high[second] = 1;
+  return ReferenceValue(basis,nodal,high,first)-ReferenceValue(basis,nodal,low,first);
+}
+
+void TestSecondDerivatives(unsigned cases, std::mt19937& random, FEOrder family = SECOND) {
   const GeomElType elements[6] = {LINE, QUAD, TRI, HEX, TET, WEDGE};
   std::uniform_real_distribution<double> value(-1, 1);
   for(GeomElType geometry : elements) {
-    currentCheck = "second derivatives " + GeometryName(geometry);
-    std::unique_ptr<femus::basis> basis = MakeBasis(geometry);
+    currentCheck = "second derivatives " + GeometryName(geometry,family);
+    std::unique_ptr<femus::basis> basis = MakeBasis(geometry,family);
     for(unsigned test = 0; test < cases; ++test) {
       std::vector<double> nodal(basis->_nc);
       for(double& coefficient : nodal) coefficient = value(random);
@@ -220,7 +239,8 @@ void TestSecondDerivatives(unsigned cases, std::mt19937& random) {
       const std::vector<long double> point = RandomPoint(geometry, random);
       for(unsigned first = 0; first < data.GetDimension(); ++first) for(unsigned second = 0; second < data.GetDimension(); ++second) {
           const long double actual = data.EvaluateSecondDerivative(first, second, point);
-          CheckNear(actual, ReferenceSecondDerivative(*basis, nodal, point, first, second), 3e-12L, "actual FEM Hessian");
+          const long double expected = family == FIRST ? LinearFamilySecondDerivative(*basis,nodal,point,first,second) : ReferenceSecondDerivative(*basis,nodal,point,first,second);
+          CheckNear(actual,expected,3e-12L,"actual FEM Hessian");
           CheckNear(actual, data.EvaluateSecondDerivative(second, first, point), 0, "symmetric derivative cache");
         }
       const std::array<unsigned long long, 4> before = data.GetWorkCounts();
@@ -509,7 +529,7 @@ void TestInvalidInputs() {
     const std::vector<long double> point(Dimension(geometry), 0);
     const long double saved = data.Evaluate(point);
     std::vector<double> invalid = nodal;
-    invalid.pop_back();
+    invalid.resize(1);
     rejected = false;
     try {
       data.Reset(geometry, invalid);
@@ -1476,11 +1496,11 @@ void CheckPreparedChart(const CutFemLevelSetData& parent, const CutFemLevelSetDa
   }
 }
 
-void TestPreparedCharts(unsigned cases, unsigned points, std::mt19937& random) {
+void TestPreparedCharts(unsigned cases, unsigned points, std::mt19937& random, FEOrder family = SECOND) {
   currentCheck = "supported axis and barycentric charts";
   std::uniform_real_distribution<double> value(-1,1);
   for(GeomElType geometry : {LINE,QUAD,TRI,HEX,TET,WEDGE}) {
-    const std::unique_ptr<femus::basis> basis = MakeBasis(geometry);
+    const std::unique_ptr<femus::basis> basis = MakeBasis(geometry,family);
     for(unsigned test = 0; test < std::min(cases,32U); ++test) {
       std::vector<double> nodal(basis->_nc);
       for(double& coefficient : nodal) coefficient = value(random);
@@ -1513,6 +1533,7 @@ void TestPreparedCharts(unsigned cases, unsigned points, std::mt19937& random) {
       }
     }
   }
+  if(family != SECOND) return;
   CutFemLevelSetData wedge(WEDGE,MakeField(WEDGE,2)), quad, swapped, line;
   wedge.Restrict(0,0.2L,quad);
   quad.PermuteAxes({1,0,2},swapped);
@@ -1527,11 +1548,11 @@ void TestPreparedCharts(unsigned cases, unsigned points, std::mt19937& random) {
   CheckNear(swapped.Evaluate(point),expected,0,"charted slices own their state after parent reset");
 }
 
-void TestProjectionAndGraphData(unsigned cases, std::mt19937& random) {
+void TestProjectionAndGraphData(unsigned cases, std::mt19937& random, FEOrder family = SECOND) {
   currentCheck = "projection algebra, graph certificates, and unit export";
   std::uniform_real_distribution<double> value(-1,1);
   for(GeomElType geometry : {LINE,QUAD,TRI,HEX,TET,WEDGE}) {
-    const std::unique_ptr<femus::basis> basis = MakeBasis(geometry);
+    const std::unique_ptr<femus::basis> basis = MakeBasis(geometry,family);
     for(unsigned test = 0; test < cases; ++test) {
       std::vector<double> nodal(basis->_nc);
       for(double& coefficient : nodal) coefficient = value(random);
@@ -1578,6 +1599,7 @@ void TestProjectionAndGraphData(unsigned cases, std::mt19937& random) {
       }
     }
   }
+  if(family != SECOND) return;
   const std::unique_ptr<femus::basis> basis = MakeBasis(QUAD);
   std::vector<double> nodal(9);
   for(unsigned n = 0; n < 9; ++n) { const double* point = basis->GetXcoarse(n); nodal[n] = point[0]*((point[1]-0.2)*(point[1]-0.2)+0.03); }
@@ -1713,18 +1735,19 @@ void TestRootSurfaceInterfaces() {
   }
 }
 
-void TestLocalFiberAnalysis(unsigned cases, std::mt19937& random) {
+void TestLocalFiberAnalysis(unsigned cases, std::mt19937& random, FEOrder family = SECOND) {
   currentCheck = "local unit fibers without LINE construction";
   std::uniform_real_distribution<double> value(-1,1), position(0.01,0.9);
   for(GeomElType geometry : {QUAD,TRI,HEX,TET,WEDGE}) {
-    const std::unique_ptr<femus::basis> basis = MakeBasis(geometry);
+    const std::unique_ptr<femus::basis> basis = MakeBasis(geometry,family);
     for(unsigned test = 0; test < cases; ++test) {
       std::vector<double> nodal(basis->_nc);
       for(double& node : nodal) node = value(random);
       CutFemLevelSetData root(geometry,nodal), slice, local, line;
       if(root.GetDimension() == 3) root.Restrict(2,position(random),slice,false);
       else slice = root;
-      local.ResetPowerCoefficients(slice.GetGeometry(),slice.GetPowerCoefficients());
+      if(family == SECOND) local.ResetPowerCoefficients(slice.GetGeometry(),slice.GetPowerCoefficients());
+      else local = slice;
       for(unsigned axis = 0; axis < 2; ++axis) for(long double fixed : {0.0L,0.25L,0.5L,0.75L,0.99L}) {
         const unsigned long long restrictions = local.GetWorkCounts()[3];
         CutFemLevelSetData::LineAnalysis actual;
@@ -1743,6 +1766,7 @@ void TestLocalFiberAnalysis(unsigned cases, std::mt19937& random) {
       }
     }
   }
+  if(family != SECOND) return;
   CutFemLevelSetData zero(QUAD,std::vector<double>(9,0));
   CutFemLevelSetData::LineAnalysis analysis;
   zero.AnalyzeLocalFiber(0,0.3L,analysis);
@@ -2058,11 +2082,11 @@ void ReferenceBallWeightMoments(GeomElType geometry, unsigned degree, unsigned m
   }
 }
 
-void TestBallWeightIntegration(unsigned dimension) {
+void TestBallWeightIntegration(unsigned dimension, FEOrder family = SECOND) {
   const std::vector<GeomElType> elements = dimension == 2 ? std::vector<GeomElType>{QUAD,TRI} : std::vector<GeomElType>{HEX,TET,WEDGE};
   for(GeomElType geometry : elements) for(unsigned degree : {2U,5U,10U}) {
     if(dimension == 3 && geometry != HEX && degree > 5) continue;
-    currentCheck = std::string(GeometryName(geometry))+" analytic ball weights degree "+std::to_string(degree);
+    currentCheck = std::string(GeometryName(geometry,family))+" analytic ball weights degree "+std::to_string(degree);
     CutFemWeight_LS<long double,boost::multiprecision::cpp_bin_float_quad> referenceFitter(geometry,degree,"legendre");
     CutFemWeight_LS<long double,boost::multiprecision::cpp_bin_float_quad> prepared(geometry,degree,"legendre");
     std::vector<double> nodal;
@@ -2070,6 +2094,7 @@ void TestBallWeightIntegration(unsigned dimension) {
     std::array<long double,3> center;
     long double radius = 0, rawError = 0, newError = 0, fittingFloor = 0;
     MakeWeightBall(geometry,nodal,coordinates,center,radius);
+    nodal.resize(CutFemLevelSetData::NodalCount(geometry,family));
     for(unsigned mode = 0; mode < 4; ++mode) {
       std::vector<long double> newH, newD, exactH, exactD, rawH, rawD, floorH, floorD;
       ReferenceBallWeightMoments(geometry,degree,mode,center,radius,exactH,exactD);
@@ -2088,7 +2113,7 @@ void TestBallWeightIntegration(unsigned dimension) {
         CheckNear(newDM[n],exactD[n],2*df+1e-8L,"fitted surface ball moment");
       }
     }
-    std::cout << std::setprecision(8) << "weight_check " << GeometryName(geometry) << " q=" << degree << " prepared_error=" << newError << " raw_error=" << rawError << " fitting_floor=" << fittingFloor << std::endl;
+    std::cout << std::setprecision(8) << "weight_check " << GeometryName(geometry,family) << " q=" << degree << " prepared_error=" << newError << " raw_error=" << rawError << " fitting_floor=" << fittingFloor << std::endl;
     Check(prepared.GetPreparedLevelSetData().GetWorkCounts()[0] == 1,"all surface modes reuse the parent polynomial reconstruction");
   }
 }
@@ -2133,8 +2158,8 @@ void TestHighDegreePreparedMoments() {
     for(unsigned mode = 0; mode < 4; ++mode) {
       std::vector<long double> values, errors, exactH, exactD;
       FELevelSetMoments::IntegrateSpatial(data,13,1e-10,1e-10,mode != 0,mode >= 2 ? &coordinates : nullptr,0,1,FELevelSetMoments::OuterQuadratureRules(),mode == 3,-1,true,workspace,values,errors);
-      if(mode == 1 && geometry == WEDGE) Check(workspace.surface.gradient == workspace.referenceMetric,"WEDGE reference bookkeeping uses the selected metric exactly once");
-      if(mode >= 2) Check(workspace.surface.gradient == workspace.metric,"physical bookkeeping retains the selected cofactor metric");
+      if(mode == 1 && geometry == WEDGE) Check(workspace.surface.physicalMetric == &workspace.referenceMetric,"WEDGE reference bookkeeping uses the selected metric exactly once");
+      if(mode >= 2) Check(workspace.surface.physicalMetric == &workspace.metric,"physical bookkeeping retains the selected cofactor metric");
       ReferenceBallWeightMoments(geometry,13,mode,center,radius,exactH,exactD);
       const long double measure = geometry == HEX ? 8 : (geometry == WEDGE ? 2 : 1);
       const long double surfaceFactor = mode == 0 ? 1 : (mode >= 2 ? (mode == 3 ? measure : 1/measure) : (geometry == HEX ? 0.5L : 1.0L));
@@ -2230,6 +2255,107 @@ void TestSmallPlanarWeights() {
   }
 }
 
+void TestSpatialSaddleRules() {
+  const unsigned long long warnings = FELevelSetMoments::QuadratureWarningCount();
+  const unsigned mixed = FELevelSetMoments::UnitMomentIndex(3,1,2,2);
+  // Integrate z analytically and apply independent 64-point Gauss rules over the projected footprint.
+  const long double bilinear[3][4] = {{0.71875L,1,0.05275282118055556L,0.02184244791666667L},{0.0727936870837328L,0.2943061940744292L,0.0000690061588288659L,0.000243173464099035L},{0.3802083333333333L,0.5L,0.00546861304521217L,0.00103624131944444L}};
+  const long double enriched[3][4] = {{0.7294742356497174L,0.9749556115585567L,0.0529379522813306L,0.0204537837930863L},{0.0738119799397353L,0.2966959015748630L,0.0000699223961188178L,0.000241367097110740L},{0.3832183865558992L,0.4914423207891095L,0.00547527492800621L,0.000964942754007211L}};
+  const long double normalMass[3][2] = {{-0.1185046611779847L,0.9664309260724567L},{-0.0008407399404926L,0.2917513708221700L},{-0.0202772714562160L,0.4925118499642625L}};
+  // For the two-saddle field integrate each hyperbolic slice in closed form, then integrate its area and log terms in z.
+  const long double symmetric[3][2] = {{0.7077883907627655L,3.8249258358738163L},{0.0390238504427917L,1.8992445393542718L},{0.2620746282435050L,3.2673201358615670L}};
+  for(GeomElType geometry : {HEX,TET,WEDGE}) {
+    currentCheck = GeometryName(geometry)+" logarithmic saddle quadrature";
+    const std::unique_ptr<femus::basis> basis = MakeBasis(geometry);
+    CutFemWeight_LS<long double,long double> rule(geometry,5,"legendre");
+    CutFemLevelSetData field;
+    std::vector<double> nodal(basis->_nc);
+    std::vector<std::vector<double>> coordinates(3,nodal);
+    for(unsigned n = 0; n < nodal.size(); ++n) for(unsigned d = 0; d < 3; ++d) coordinates[d][n] = UnitNode(*basis,n,d);
+    for(unsigned test = 0; test < (geometry == TET ? 4U : 3U); ++test) {
+      for(unsigned n = 0; n < nodal.size(); ++n) {
+        const double x = coordinates[0][n], y = coordinates[1][n], z = coordinates[2][n];
+        nodal[n] = z-0.25-0.5*(x-0.25)*(y-0.25);
+        if(test == 1) nodal[n] += 2*x*y*z*(geometry == TET ? 1-x-y-z : (1-z)*(geometry == WEDGE ? 1-x-y : (1-x)*(1-y)));
+        if(test == 2) nodal[n] = (x-0.25)*(y-0.25)+(x-0.25)*(z-0.25)+(y-0.25)*(z-0.25)+0.0625*0.0625;
+        if(test == 3) nodal[n] = 1-x-y-z-0.25-0.5*(y-0.25)*(z-0.25);
+      }
+      field.Reset(geometry,nodal);
+      const long double scale = field.GetUnitToReferenceMeasureScale();
+      const long double* expected = test == 1 ? enriched[geometry] : (test == 2 ? symmetric[geometry] : bilinear[geometry]);
+      std::vector<long double> automaticH, automaticD;
+      const unsigned forced = geometry == TET && test != 3 ? 4U : (geometry == WEDGE && test == 2 ? 2U : 1U);
+      for(unsigned direction : {0U,forced}) {
+        rule.SetIntegrationDirection(direction);
+        const unsigned long long logs = FELevelSetMoments::OuterIntervalQuadrature::Statistics(3).logarithmicPanels;
+        std::vector<long double> h, d;
+        rule.GetWeightsFromLevelSetData(field,h,d,1e-8,1e-8);
+        h = FittedWeightMoments(rule,geometry,3,h,5);
+        d = FittedWeightMoments(rule,geometry,3,d,5);
+        Check((FELevelSetMoments::OuterIntervalQuadrature::Statistics(3).logarithmicPanels > logs) == (direction != 0 || test == 2),"graph and saddle select the expected rule");
+        CheckNear(h[0]/scale,expected[0],1e-9L,"independent positive volume");
+        CheckNear(d[0]/scale,expected[1],1e-9L,"independent delta mass");
+        if(test < 2) {
+          CheckNear(h[mixed]/scale,expected[2],1e-9L,"independent degree-five positive moment");
+          CheckNear(d[mixed]/scale,expected[3],1e-9L,"independent degree-five delta moment");
+        }
+        if(direction == 0) { automaticH = h; automaticD = d; }
+        else for(unsigned n = 0; n < h.size(); ++n) { CheckNear(h[n]/scale,automaticH[n]/scale,1e-9L,"positive moments agree across directions"); CheckNear(d[n]/scale,automaticD[n]/scale,1e-9L,"delta moments agree across directions"); }
+      }
+      if(test == 0) {
+        const unsigned long long searches = FELevelSetMoments::SurfaceEndpointIntegration::Statistics().criticalSearches;
+        const unsigned long long plans = FELevelSetMoments::SurfaceEndpointIntegration::Statistics().eventBuilds;
+        std::vector<long double> h, tangential;
+        std::vector<std::vector<long double>> normal;
+        const unsigned long long restrictions = rule.GetPreparedStatistics().surfaceRestrictions;
+        rule.GetTangentialAndNormalSurfaceWeightsFromLevelSetData(field,coordinates,h,tangential,normal,1e-8,1e-8);
+        const unsigned long long jointRestrictions = rule.GetPreparedStatistics().surfaceRestrictions-restrictions;
+        rule.ClearCache();
+        std::vector<long double> separateH, separateT;
+        std::vector<std::vector<long double>> separateN;
+        rule.GetTangentialSurfaceWeightsFromLevelSetData(field,coordinates,separateH,separateT,1e-8,1e-8);
+        rule.GetNormalSurfaceWeightsFromLevelSetData(field,coordinates,separateH,separateN,1e-8,1e-8);
+        Check(h == separateH && tangential == separateT && normal == separateN,"joint and separate calls fit the same weights");
+        Check(jointRestrictions > 0 && rule.GetPreparedStatistics().surfaceRestrictions-restrictions-jointRestrictions > jointRestrictions,"joint weights reuse common outer slices");
+        CheckNear(FittedWeightMoments(rule,geometry,3,tangential,5)[0]/(scale*scale),normalMass[geometry][1],1e-9L,"independent tangential mass on a saddle projection");
+        for(unsigned d = 0; d < 3; ++d) CheckNear(FittedWeightMoments(rule,geometry,3,normal[d],5)[0]/scale,normalMass[geometry][d == 2],1e-9L,"independent signed normal mass on a saddle projection");
+        Check(FELevelSetMoments::SurfaceEndpointIntegration::Statistics().criticalSearches == searches && FELevelSetMoments::SurfaceEndpointIntegration::Statistics().eventBuilds == plans,"forced projection shared across all weight components");
+        std::vector<std::vector<double>> rotated = coordinates;
+        for(unsigned n = 0; n < nodal.size(); ++n) { rotated[0][n] = -coordinates[1][n]; rotated[1][n] = coordinates[0][n]; }
+        if(geometry == TET) rule.SetIntegrationDirection(1);
+        rule.GetTangentialAndNormalSurfaceWeightsFromLevelSetData(field,rotated,h,tangential,normal,1e-8,1e-8);
+        CheckNear(FittedWeightMoments(rule,geometry,3,tangential,5)[0]/(scale*scale),normalMass[geometry][1],1e-9L,"rotation preserves the inverse metric");
+        for(unsigned d = 0; d < 3; ++d) CheckNear(FittedWeightMoments(rule,geometry,3,normal[d],5)[0]/scale,(d == 0 ? -1 : 1)*normalMass[geometry][d == 2],1e-9L,"joint weights follow the rotated physical normal");
+      }
+    }
+  }
+  FELevelSetMoments::EndpointProjection projection;
+  CutFemLevelSetData field;
+  unsigned long long searches = 0;
+  std::vector<long double> coefficients(27);
+  coefficients[0] = -0.375L-0.375L*0.375L;
+  coefficients[1] = 1;
+  coefficients[3] = coefficients[9] = 0.375L;
+  coefficients[12] = -1;
+  for(GeomElType geometry : {HEX,TET,WEDGE}) {
+    field.ResetPowerCoefficients(geometry,coefficients);
+    projection.Bind(field);
+    const FELevelSetMoments::EndpointAxisProjection& axis = projection.CriticalPoints(field,2,searches);
+    Check(axis.critical.size() == (geometry == TET ? 0U : 1U),"only saddles inside the reference element are retained");
+  }
+  coefficients[0] = -0.125L-0.375L*0.375L;
+  field.ResetPowerCoefficients(WEDGE,coefficients);
+  projection.Bind(field);
+  CheckNear(projection.CriticalPoints(field,2,searches).critical.at(0).height,0.125L,1e-15L,"changed field refreshes saddle height");
+  coefficients[0] = -0.125L-0.625L*0.625L;
+  coefficients[3] = coefficients[9] = 0.625L;
+  field.ResetPowerCoefficients(WEDGE,coefficients);
+  projection.Bind(field);
+  Check(projection.CriticalPoints(field,2,searches).critical.empty(),"prism excludes the saddle across its sloping face");
+  Check(searches == 5,"projection cache distinguishes element shape and field");
+  Check(FELevelSetMoments::QuadratureWarningCount() == warnings,"spatial saddle rules meet the requested tolerance");
+}
+
 void TestHexSaddleProjection() {
   currentCheck = "HEX27 tangential weights with saddle points in all three projections";
   const std::vector<double> nodal = {-0.00013635390802039783,-0.00064460436066085297,-0.0011683214673039054,0.00010500267777512871,-0.00030361125340942513,0.00069214235526596853,0.0015287449843700938,1.1934081100784282e-05,-8.0977860379127177e-05,-0.00096900392774501663,-0.00063573883900853751,0.00014999234775047162,-0.00015277686883369306,0.0013024057266662083,0.0011367187800165118,-0.00038773668000858705,-0.00065389955078982878,0.00024418757758534298,-8.51184712337801e-05,0.00017688451792260501,6.7841713189283255e-05,8.7424330826183446e-05,0.00015990330642173079,-0.00016207556802104204,-0.00034120090070308828,0.00048832599574893606,0.00021377421661503265};
@@ -2239,8 +2365,10 @@ void TestHexSaddleProjection() {
   CutFemWeight_LS<long double,long double> quadrature(HEX,5,"legendre");
   std::vector<long double> positive, surface;
   const unsigned long long warnings = FELevelSetMoments::QuadratureWarningCount();
+  const unsigned long long searches = FELevelSetMoments::SurfaceEndpointIntegration::Statistics().criticalSearches;
   const unsigned long long logPanels = FELevelSetMoments::OuterIntervalQuadrature::Statistics(3).logarithmicPanels;
   quadrature.GetTangentialSurfaceWeightsFromNodalGeometry(nodal,coordinates,positive,surface,1e-8,1e-8);
+  Check(FELevelSetMoments::SurfaceEndpointIntegration::Statistics().criticalSearches == searches+1,"tangential weights analyze only the shared outer axis");
   Check(FELevelSetMoments::OuterIntervalQuadrature::Statistics(3).logarithmicPanels > logPanels,"interior saddles use logarithmic quadrature");
   Check(FELevelSetMoments::QuadratureWarningCount() == warnings,"saddle projection meets the requested tolerance");
   const std::vector<long double> h = FittedWeightMoments(quadrature,HEX,3,positive,5), d = FittedWeightMoments(quadrature,HEX,3,surface,5);
@@ -2258,6 +2386,28 @@ void TestHexSaddleProjection() {
   const std::array<long double,3> expectedNormal = {168.65300890836528L,271.57008413395181L,534.28540021517574L};
   for(unsigned axis = 0; axis < 3; ++axis) CheckNear(FittedWeightMoments(quadrature,HEX,3,normals[axis],5)[0]/8,expectedNormal[axis],1e-8L,"signed normal mass");
   Check(FELevelSetMoments::QuadratureWarningCount() == warnings,"signed saddle projections meet the requested tolerance");
+  const unsigned long long plans = FELevelSetMoments::SurfaceEndpointIntegration::Statistics().eventBuilds;
+  std::vector<std::vector<double>> rotated = {coordinates[2],coordinates[0],coordinates[1]};
+  quadrature.GetNormalSurfaceWeightsFromNodalGeometry(nodal,rotated,positive,normals,1e-8,1e-8);
+  for(unsigned axis = 0; axis < 3; ++axis) CheckNear(FittedWeightMoments(quadrature,HEX,3,normals[axis],5)[0]/8,expectedNormal[(axis+2)%3],1e-8L,"rotated signed normal mass");
+  Check(FELevelSetMoments::SurfaceEndpointIntegration::Statistics().criticalSearches == searches+1,"signed normals and rotated geometry reuse the shared critical points");
+  Check(FELevelSetMoments::SurfaceEndpointIntegration::Statistics().eventBuilds == plans,"rotating the physical map reuses reference event plans");
+
+  currentCheck = "HEX27 shared outer axis on element 69612";
+  CutFemWeight_LS<long double,long double> joint(HEX,5,"legendre");
+  const CutFemLevelSetData saddle(HEX,nodal);
+  FELevelSetMoments::EndpointProjection projection;
+  projection.Bind(saddle);
+  Check(projection.SharedHexOuter(saddle,15) == 1,"the face-normal criterion selects y");
+  const unsigned long long previousPlans = FELevelSetMoments::SurfaceEndpointIntegration::Statistics().eventBuilds;
+  const unsigned long long previousHits = FELevelSetMoments::OuterIntervalQuadrature::Statistics(2).reusedPanels;
+  joint.GetTangentialAndNormalSurfaceWeightsFromLevelSetData(saddle,coordinates,positive,surface,normals,1e-8,1e-8);
+  Check(FELevelSetMoments::SurfaceEndpointIntegration::Statistics().eventBuilds == previousPlans+1,"all five weights use one outer projection");
+  Check(FELevelSetMoments::OuterIntervalQuadrature::Statistics(2).reusedPanels > previousHits,"the combined call reuses embedded planar estimates");
+  const std::vector<long double> jointH = FittedWeightMoments(joint,HEX,3,positive,5), jointT = FittedWeightMoments(joint,HEX,3,surface,5);
+  for(unsigned n = 0; n < h.size(); ++n) { CheckNear(jointH[n]/8,h[n]/8,1e-8L,"joint positive moment"); CheckNear(jointT[n]/8,d[n]/8,1e-8L,"joint tangential moment"); }
+  for(unsigned axis = 0; axis < 3; ++axis) CheckNear(FittedWeightMoments(joint,HEX,3,normals[axis],5)[0]/8,expectedNormal[axis],1e-8L,"joint signed normal mass");
+  Check(FELevelSetMoments::QuadratureWarningCount() == warnings,"shared saddle projection meets tolerance");
 
   currentCheck = "HEX27 whole-element outer direction";
   const std::vector<double> twoSaddles = {0.0011137319967982392,-0.00045001059519084603,-0.00097515682293665851,-0.00044996036212267804,0.0010944453954665851,-0.00046172092017875941,-0.00094752956408125589,-0.00046126626498387268,0.00043708252339941863,-0.00047416194807737297,-0.00047334447336950652,0.00043753463971559842,0.0004744843356212895,-0.00043373395702033028,-0.00043289383593618681,0.00047494675803111722,0.00094471009657230037,-0.00072743005977729839,-0.0009410772621390492,-0.00072732978923546558,0.00050921245406149401,-0.00045414287132016754,-0.00045327738702507608,0.00050912104630967091,0.00060012500935635962,0.00020820008447767745,0.00014636136428263074};
@@ -2290,7 +2440,9 @@ void TestCenteredNormalWeights() {
     if(sign != 0) for(double& value : nodal) value = -value;
     std::vector<long double> h;
     std::vector<std::vector<long double>> normal;
-    quadrature.GetNormalSurfaceWeightsFromNodalGeometry(nodal,coordinates,h,normal,1e-10,1e-10);
+    std::vector<long double> tangential;
+    if(sign == 0) quadrature.GetNormalSurfaceWeightsFromNodalGeometry(nodal,coordinates,h,normal,1e-10,1e-10);
+    else quadrature.GetTangentialAndNormalSurfaceWeightsFromNodalGeometry(nodal,coordinates,h,tangential,normal,1e-10,1e-10);
     for(unsigned component = 0; component < 3; ++component) {
       const std::vector<long double> moments = FittedWeightMoments(quadrature,HEX,3,normal[component],2);
       CheckNear(moments[0],0,2e-12L,"centered normal has zero mean");
@@ -2416,6 +2568,12 @@ void TestReviewedWeightState() {
   Check(afterH == originalH && afterD == originalD,"cache hits retain the last actually integrated pair");
 }
 
+void TestHexElements(const std::string& path, unsigned nodes, const std::string& moments, bool benchmark, int budget);
+void TestAxisCuts();
+void TestSpatialFallback(GeomElType shape, bool benchmark);
+void ReplaySpatialFallback(GeomElType shape, const std::string& path, bool benchmark);
+void TestNodalFamilies(bool benchmark, bool curvedMaps);
+
 int main(int argc, char** argv) {
   try {
     unsigned cases = 64, points = 32;
@@ -2424,8 +2582,17 @@ int main(int argc, char** argv) {
     bool surfaceBenchmark = false;
     bool dataBenchmark = false;
     bool algebraBenchmark = false;
+    bool familyTests = false, familyBenchmark = false, curvedMaps = false;
+    GeomElType fallbackTest = LINE;
+    bool fallbackBenchmark = false;
+    std::string spatialFixture;
     bool weightTests = false;
     bool weightBenchmark = false;
+    std::string hex27Fixture, hexMoments;
+    bool hexBenchmark = false, axisTests = false;
+    int hexBudget = -1;
+    unsigned hexNodes = 27;
+    FEOrder dataFamily = SECOND;
     unsigned weightDimension = 0;
     for(int i = 1; i < argc; ++i) {
       const std::string option = argv[i];
@@ -2442,20 +2609,59 @@ int main(int argc, char** argv) {
       else if(option == "--benchmark-surface") surfaceBenchmark = true;
       else if(option == "--benchmark-data") dataBenchmark = true;
       else if(option == "--benchmark-algebra") algebraBenchmark = true;
+      else if((option == "--test-spatial-fallback" || option == "--benchmark-spatial-fallback") && i+1 < argc) {
+        const std::string shape(argv[++i]);
+        if(shape != "tet" && shape != "wedge") throw std::invalid_argument("Spatial fallback tests require tet or wedge.");
+        fallbackTest = shape == "tet" ? TET : WEDGE;
+        fallbackBenchmark = option == "--benchmark-spatial-fallback";
+        if(i+1 < argc && argv[i+1][0] != '-') spatialFixture = argv[++i];
+      }
+      else if(option == "--test-axis-cuts") axisTests = true;
+      else if(option == "--benchmark-hex-elements" && i+1 < argc) { hex27Fixture = argv[++i]; hexBenchmark = true; }
+      else if(option == "--benchmark-capped-hex-elements" && i+1 < argc) { hex27Fixture = argv[++i]; hexBudget = 50000; }
+      else if(option == "--test-fixed-hex-elements" && i+1 < argc) { hex27Fixture = argv[++i]; hexBudget = 0; }
+      else if(option == "--test-nodal-families") familyTests = true;
+      else if(option == "--benchmark-curved-nodal-families") { familyTests = true; familyBenchmark = true; curvedMaps = true; }
+      else if(option == "--benchmark-nodal-families") familyBenchmark = true;
       else if(option == "--test-weights") weightTests = true;
+      else if(option == "--test-hex27-elements" && i+1 < argc) hex27Fixture = argv[++i];
+      else if((option == "--hex8-moments" || option == "--hex20-moments") && i+1 < argc) { hexNodes = option == "--hex8-moments" ? 8 : 20; hexMoments = argv[++i]; }
+      else if(option == "--data-family" && i+1 < argc) {
+        const std::string name = argv[++i];
+        if(name == "linear") dataFamily = FIRST;
+        else if(name == "serendipity") dataFamily = SERENDIPITY;
+        else throw std::invalid_argument("Unknown level-set test family "+name);
+      }
       else if(option == "--benchmark-weights") weightBenchmark = true;
       else if(option == "--weight-dimension" && i+1 < argc) { const std::string value = argv[++i]; if(value.empty() || value.find_first_not_of("0123456789") != std::string::npos) throw std::invalid_argument("Invalid weight-test dimension."); weightDimension = static_cast<unsigned>(std::stoul(value)); if(weightDimension < 1 || weightDimension > 3) throw std::invalid_argument("Weight-test dimension must be one, two, or three."); }
       else if(option == "--help") {
-        std::cout << "MultiPhase_ex47 [--cases N] [--points N] [--benchmark] [--benchmark-quadrature] [--benchmark-surface] [--benchmark-data] [--benchmark-algebra] [--test-weights] [--benchmark-weights] [--weight-dimension 1|2|3]\n";
+        std::cout << "MultiPhase_ex47 [--cases N] [--points N] [--benchmark] [--benchmark-quadrature] [--benchmark-surface] [--benchmark-data] [--benchmark-algebra] [--test-weights] [--test-nodal-families] [--test-axis-cuts] [--test-spatial-fallback|--benchmark-spatial-fallback tet|wedge [HEX27-file]] [--benchmark-hex-elements FILE] [--benchmark-capped-hex-elements FILE] [--test-fixed-hex-elements FILE] [--benchmark-nodal-families|--benchmark-curved-nodal-families] [--data-family linear|serendipity] [--test-hex27-elements FILE [--hex8-moments FILE|--hex20-moments FILE]] [--benchmark-weights] [--weight-dimension 1|2|3]\n";
         return 0;
       }
       else throw std::invalid_argument("Unknown or incomplete argument: " + option);
+    }
+    if(fallbackTest != LINE) { if(spatialFixture.empty()) TestSpatialFallback(fallbackTest,fallbackBenchmark); else ReplaySpatialFallback(fallbackTest,spatialFixture,fallbackBenchmark); return 0; }
+    if(axisTests) { TestAxisCuts(); return 0; }
+    if(familyTests || familyBenchmark) { TestNodalFamilies(familyBenchmark,curvedMaps); return 0; }
+    if(!hexMoments.empty() && hex27Fixture.empty()) throw std::invalid_argument("Reduced HEX references require the recorded HEX27 fixture.");
+    if(!hex27Fixture.empty()) { TestHexElements(hex27Fixture,hexNodes,hexMoments,hexBenchmark,hexBudget); return 0; }
+    if(dataFamily != SECOND) {
+      std::mt19937 random(470013);
+      TestReconstruction(cases,points,random,dataFamily);
+      TestRestrictions(cases,points,random,dataFamily);
+      TestSecondDerivatives(cases,random,dataFamily);
+      TestPreparedCharts(cases,points,random,dataFamily);
+      TestProjectionAndGraphData(cases,random,dataFamily);
+      TestLocalFiberAnalysis(cases,random,dataFamily);
+      if(dataFamily == SERENDIPITY) { TestBallWeightIntegration(2,dataFamily); TestBallWeightIntegration(3,dataFamily); }
+      std::cout << checks << " family checks passed.\n";
+      return 0;
     }
     if(quadratureBenchmark) { BenchmarkQuadratureKernels(); return 0; }
     if(surfaceBenchmark) { BenchmarkSelectiveSurfaceKernels(); return 0; }
     if(dataBenchmark) { BenchmarkDataReuse(); return 0; }
     if(algebraBenchmark) { BenchmarkPreparedAlgebra(); return 0; }
-    if(weightTests) { TestReviewedWeightState(); if(weightDimension == 0 || weightDimension == 1) TestLineWeightIntegration(); if(weightDimension == 0 || weightDimension == 2) { TestBallWeightIntegration(2); TestElementWeightOptions(2); TestSmallPlanarWeights(); } if(weightDimension == 0 || weightDimension == 3) { TestBallWeightIntegration(3); TestElementWeightOptions(3); TestHexSaddleProjection(); TestCenteredNormalWeights(); TestHighDegreePreparedMoments(); } std::cout << "weight checks passed: " << checks << '\n'; return 0; }
+    if(weightTests) { TestReviewedWeightState(); if(weightDimension == 0 || weightDimension == 1) TestLineWeightIntegration(); if(weightDimension == 0 || weightDimension == 2) { TestBallWeightIntegration(2); TestElementWeightOptions(2); TestSmallPlanarWeights(); } if(weightDimension == 0 || weightDimension == 3) { TestBallWeightIntegration(3); TestElementWeightOptions(3); TestHexSaddleProjection(); TestSpatialSaddleRules(); TestCenteredNormalWeights(); TestHighDegreePreparedMoments(); } std::cout << "weight checks passed: " << checks << '\n'; return 0; }
     if(weightBenchmark) { if(weightDimension == 0 || weightDimension == 1) BenchmarkLineWeights(); if(weightDimension == 0 || weightDimension == 2) BenchmarkElementWeights(2); if(weightDimension == 0 || weightDimension == 3) BenchmarkElementWeights(3); return 0; }
     std::mt19937 random(470013);
     const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();

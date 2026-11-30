@@ -7,9 +7,54 @@
 
 namespace FELevelSetMoments {
 
+struct SpatialFallbackWork {
+  unsigned axis = 3;
+  unsigned evaluations = 0;
+  double projectedWork = 0;
+  bool usedFixedRule = false;
+  unsigned fixedFibers = 0;
+  unsigned volumePoints = 0;
+};
+
+struct HexFallbackWork : SpatialFallbackWork {};
+
+struct SpatialAdaptiveLimitReached {};
+
+class SpatialAdaptiveBudget {
+public:
+  SpatialAdaptiveBudget(SpatialFallbackWork& result, unsigned maximum) : work(result), limit(maximum), previous(Active()) { Active() = this; }
+  ~SpatialAdaptiveBudget() { Active() = previous; }
+  SpatialAdaptiveBudget(const SpatialAdaptiveBudget&) = delete;
+  SpatialAdaptiveBudget& operator=(const SpatialAdaptiveBudget&) = delete;
+
+  static void Charge() {
+    SpatialAdaptiveBudget* budget = Active();
+    if(budget == nullptr) return;
+    unsigned& used = budget->work.evaluations;
+    if(used == budget->limit) throw SpatialAdaptiveLimitReached();
+    ++used;
+  }
+
+  static SpatialAdaptiveBudget*& Active() { static thread_local SpatialAdaptiveBudget* budget = nullptr; return budget; }
+  unsigned Used() const { return work.evaluations; }
+  unsigned& Axis() { return work.axis; }
+  void CheckRemaining(double remaining) {
+    const double estimate = Used()+remaining;
+    if(estimate > limit) { work.projectedWork = estimate; throw SpatialAdaptiveLimitReached(); }
+  }
+private:
+  SpatialFallbackWork& work;
+  const unsigned limit;
+  SpatialAdaptiveBudget* previous;
+};
+
 class OuterQuadratureResolutionError : public std::runtime_error {
 public:
   explicit OuterQuadratureResolutionError(const std::string& message) : std::runtime_error(message) {}
+};
+
+struct PredictedBudgetExhaustion : public QuadratureAccuracyRetry {
+  PredictedBudgetExhaustion() : QuadratureAccuracyRetry("3D projection: remaining slices are predicted to exceed the evaluation budget") {}
 };
 
 struct OuterIntervalStatistics {
@@ -23,12 +68,14 @@ struct OuterIntervalStatistics {
   unsigned long long coordinateCollapses = 0;
   unsigned long long resolutionLimits = 0;
   unsigned long long childResolutionFailures = 0;
+  unsigned long long predictedBudgetRetries = 0;
   unsigned long long regularIntervals = 0;
   unsigned long long oneSingularIntervals = 0;
   unsigned long long twoSingularIntervals = 0;
   unsigned long long higherOrderMaps = 0;
   unsigned long long samples = 0;
   unsigned long long precisionSamples = 0;
+  unsigned long long reusedPanels = 0;
   unsigned long long acceptedMoments = 0;
   unsigned long long skippedMoments = 0;
   std::array<unsigned long long,15> regularRulePanels = {};
@@ -45,6 +92,33 @@ struct OuterInterval {
   unsigned exponent = 1;
   bool exactEndpoint = true;
   bool logarithmic = false;
+  long double linearFraction = 0;
+};
+
+struct OuterWorkForecast {
+  std::array<unsigned,3> pendingSlices = {};
+  std::array<unsigned,3> sampledSlices = {};
+  std::array<unsigned long long,3> sampledWork = {};
+  SpatialAdaptiveBudget* budget = nullptr;
+  unsigned observedSlices = 0;
+  unsigned long long observedWork = 0;
+
+  unsigned PendingSlices() const { return pendingSlices[0]+pendingSlices[1]+pendingSlices[2]; }
+  void ObserveSlice(unsigned cost, unsigned remainingPanelSlices, double pendingSiblingWork) {
+    observedWork += cost;
+    ++observedSlices;
+    if(observedSlices < 8) return;
+    const double rate = static_cast<double>(observedWork)/observedSlices;
+    budget->CheckRemaining((remainingPanelSlices+PendingSlices())*rate+pendingSiblingWork);
+  }
+
+  static unsigned RuleType(const OuterInterval& interval, bool logarithmic) { return logarithmic ? 2U : static_cast<unsigned>(interval.mapping != 0); }
+
+  double PendingWork() const {
+    double work = 0;
+    for(unsigned i = 0; i < pendingSlices.size(); ++i) work += pendingSlices[i]*(sampledSlices[i] ? static_cast<double>(sampledWork[i])/sampledSlices[i] : 1.0);
+    return work;
+  }
 };
 
 struct OuterIntervalPoint {
@@ -52,6 +126,32 @@ struct OuterIntervalPoint {
   long double coordinate = 0;
   long double offset = 0;
   long double jacobian = 1;
+  bool precisionProbe = false;
+};
+
+// Blocks hold the volume, tangential and three signed-normal embedded estimates on one planar panel.
+struct SharedSurfacePanel {
+  unsigned storedDegree = 0;
+  unsigned moments = 0;
+  unsigned blocks = 0;
+  std::vector<long double> values, errors;
+  std::vector<SharedSurfacePanel> children;
+
+  bool Covers(unsigned count, unsigned required) const { return moments >= count && (blocks & required) == required; }
+
+  void Read(unsigned degree, unsigned block, const std::vector<unsigned char>& active, std::vector<long double>& result, std::vector<long double>& error) const {
+    const unsigned count = active.size()/2;
+    result.assign(active.size(),0);
+    error.assign(active.size(),0);
+    unsigned source = 0, target = 0;
+    for(unsigned i = 0; i <= degree; ++i) {
+      for(unsigned j = 0; j <= degree-i; ++j, ++target) {
+        if(active[target]) { result[target] = values[source+j]; error[target] = errors[source+j]; }
+        if(active[count+target]) { result[count+target] = values[block*moments+source+j]; error[count+target] = errors[block*moments+source+j]; }
+      }
+      source += storedDegree+1-i;
+    }
+  }
 };
 
 class OuterIntervalQuadrature {
@@ -85,8 +185,16 @@ public:
     return result;
   }
 
-  static OuterIntervalPoint Point(const OuterInterval& interval, long double parameter) {
+  static OuterIntervalPoint Point(const OuterInterval& interval, long double parameter, long double* parameterJacobian = nullptr) {
     OuterIntervalPoint result;
+    if(parameterJacobian != nullptr) *parameterJacobian = 1;
+    if(interval.linearFraction > 0) {
+      // The existing fold sampler uses t, where t² = c*s + (1-c)*s², and the quadrature weights absorb dt/ds.
+      const long double linear = interval.linearFraction;
+      const long double t = std::sqrt(parameter*std::fma(1-linear,parameter,linear));
+      if(parameterJacobian != nullptr) *parameterJacobian = std::fma(2*(1-linear),parameter,linear)/(2*t);
+      parameter = t;
+    }
     result.parameter = parameter;
     result.coordinate = parameter;
     if(interval.mapping != 0) {
@@ -135,16 +243,29 @@ public:
     else { node = nodes8[q-12]; high = 0; low = weights8[q-12]; }
   }
 
-  template<class Context> static bool Panel(const GaussKronrodRule& rule, Context& context, void (*sample)(Context&, const OuterIntervalPoint&, const std::vector<unsigned char>&, std::vector<long double>&, std::vector<long double>&, long double, long double, long double), const OuterInterval& interval, long double left, long double right, const std::vector<unsigned char>& active, long double absoluteH, long double absoluteD, long double relative, unsigned maximumEvaluations, unsigned& evaluations, unsigned dimension, bool precisionCheck, bool logarithmic, std::vector<long double>& values, std::vector<long double>& errors) {
+  template<class Context> static bool Panel(const GaussKronrodRule& rule, Context& context, void (*sample)(Context&, const OuterIntervalPoint&, const std::vector<unsigned char>&, std::vector<long double>&, std::vector<long double>&, long double, long double, long double), const OuterInterval& interval, long double left, long double right, const std::vector<unsigned char>& active, long double absoluteH, long double absoluteD, long double relative, unsigned maximumEvaluations, unsigned& evaluations, unsigned dimension, bool precisionCheck, bool logarithmic, std::vector<long double>& values, std::vector<long double>& errors, OuterWorkForecast* forecast = nullptr, double pendingSiblingWork = 0) {
     const unsigned long long previousWarnings = QuadratureWarningCount();
     const long double middle = left+0.5L*(right-left);
     const long double half = 0.5L*(right-left);
-    const long double physicalWidth = interval.mapping == 0 ? right-left : interval.delta*(ReferencePower(right,interval.exponent)-ReferencePower(left,interval.exponent));
+    long double physicalWidth = right-left;
+    if(interval.linearFraction > 0) physicalWidth = interval.delta*(right-left)*(interval.linearFraction+(1-interval.linearFraction)*(right+left));
+    else if(interval.mapping != 0) physicalWidth = interval.delta*(ReferencePower(right,interval.exponent)-ReferencePower(left,interval.exponent));
     values.assign(active.size(),0);
     errors.assign(active.size(),0);
     std::vector<long double> low(active.size(),0);
     std::vector<long double> norm(active.size(),0);
+    std::vector<long double> value, error, adjacentValue, adjacentError;
+    const long double sampleAbsoluteH = absoluteH/physicalWidth, sampleAbsoluteD = absoluteD/physicalWidth;
+    std::vector<std::array<unsigned,2>> spans;
+    unsigned skipped = 0;
+    for(unsigned n = 0; n < active.size();) {
+      if(!active[n]) { ++n; ++skipped; continue; }
+      const unsigned first = n;
+      while(n < active.size() && active[n]) ++n;
+      spans.push_back({first,n});
+    }
     const unsigned size = logarithmic ? 20 : rule.size;
+    unsigned remainingSlices = logarithmic ? 20U : rule.kronrod;
     for(unsigned q = 0; q < size; ++q) for(unsigned side = 0; side < (logarithmic || q == 0 ? 1U : 2U); ++side) {
       long double parameter, weight, gaussWeight;
       if(logarithmic) { LogarithmicNode(q,parameter,weight,gaussWeight); parameter *= right; weight *= right; gaussWeight *= right; }
@@ -153,14 +274,22 @@ public:
         weight = half*rule.weights[q];
         gaussWeight = q%2U == (rule.gauss%2U == 0 ? 1U : 0U) ? half*rule.gaussWeights[q/2U] : 0;
       }
-      const OuterIntervalPoint point = Point(interval,parameter);
+      long double parameterJacobian;
+      const OuterIntervalPoint point = Point(interval,parameter,&parameterJacobian);
       if(interval.mapping != 0 && point.coordinate == interval.endpoint) throw OuterQuadratureResolutionError("A transformed outer point collapsed onto its endpoint.");
-      std::vector<long double> value;
-      std::vector<long double> error;
+      if(interval.linearFraction > 0) {
+        weight *= parameterJacobian;
+        gaussWeight *= parameterJacobian;
+      }
+      value.clear();
+      error.clear();
       ++Statistics(dimension).samples;
-      sample(context,point,active,value,error,absoluteH/physicalWidth,absoluteD/physicalWidth,relative);
+      const unsigned paid = forecast == nullptr ? 0 : forecast->budget->Used();
+      sample(context,point,active,value,error,sampleAbsoluteH,sampleAbsoluteD,relative);
+      if(forecast != nullptr) forecast->ObserveSlice(forecast->budget->Used()-paid,--remainingSlices,pendingSiblingWork);
       if(precisionCheck) {
         OuterIntervalPoint adjacent = point;
+        adjacent.precisionProbe = true;
         if(interval.mapping == 0) {
           adjacent.coordinate = std::nextafter(point.coordinate,left);
           if(adjacent.coordinate == left) adjacent.coordinate = std::nextafter(point.coordinate,right);
@@ -173,44 +302,100 @@ public:
           if(adjacent.coordinate == interval.endpoint) throw OuterQuadratureResolutionError("An adjacent outer point collapsed onto its endpoint.");
           adjacent.parameter = std::pow(std::abs(adjacent.offset)/interval.delta,1.0L/interval.exponent);
         }
-          std::vector<long double> adjacentValue;
-        std::vector<long double> adjacentError;
+        adjacentValue.clear();
+        adjacentError.clear();
         ++Statistics(dimension).samples;
         ++Statistics(dimension).precisionSamples;
-        sample(context,adjacent,active,adjacentValue,adjacentError,absoluteH/physicalWidth,absoluteD/physicalWidth,relative);
-        for(unsigned n = 0; n < active.size(); ++n) if(active[n]) error[n] += std::abs(value[n]-adjacentValue[n])+adjacentError[n];
+        sample(context,adjacent,active,adjacentValue,adjacentError,sampleAbsoluteH,sampleAbsoluteD,relative);
+        if(error.empty()) error.assign(active.size(),0);
+        for(const std::array<unsigned,2>& span : spans) for(unsigned n = span[0]; n < span[1]; ++n) error[n] += std::abs(value[n]-adjacentValue[n])+(adjacentError.empty() ? 0 : adjacentError[n]);
       }
-      for(unsigned n = 0; n < active.size(); ++n) {
-        if(!active[n]) { ++Statistics(dimension).skippedMoments; continue; }
+      Statistics(dimension).skippedMoments += skipped;
+      for(const std::array<unsigned,2>& span : spans) for(unsigned n = span[0]; n < span[1]; ++n) {
         values[n] += weight*value[n];
         low[n] += gaussWeight*value[n];
-        errors[n] += (logarithmic ? weight+gaussWeight : weight)*error[n];
         norm[n] += weight*std::abs(value[n]);
       }
+      if(!error.empty()) for(const std::array<unsigned,2>& span : spans) for(unsigned n = span[0]; n < span[1]; ++n) errors[n] += (logarithmic ? weight+gaussWeight : weight)*error[n];
     }
-    for(unsigned n = 0; n < active.size(); ++n) if(active[n]) errors[n] += std::max(std::abs(values[n]-low[n]),256*std::numeric_limits<long double>::epsilon()*norm[n]);
+    for(const std::array<unsigned,2>& span : spans) for(unsigned n = span[0]; n < span[1]; ++n) errors[n] += std::max(std::abs(values[n]-low[n]),256*std::numeric_limits<long double>::epsilon()*norm[n]);
     return QuadratureWarningCount() == previousWarnings;
   }
 
-  template<class Context> static void Adaptive(Context& context, void (*sample)(Context&, const OuterIntervalPoint&, const std::vector<unsigned char>&, std::vector<long double>&, std::vector<long double>&, long double, long double, long double), const OuterInterval& interval, long double left, long double right, long double absoluteH, long double absoluteD, long double relative, unsigned depth, unsigned maximumDepth, unsigned maximumEvaluations, unsigned& evaluations, unsigned& accepted, unsigned dimension, const std::vector<unsigned char>& requested, std::vector<long double>& total, std::vector<long double>& totalErrors, const OuterQuadratureRules& rules = OuterQuadratureRules()) {
+  template<class Context> static void Adaptive(Context& context, void (*sample)(Context&, const OuterIntervalPoint&, const std::vector<unsigned char>&, std::vector<long double>&, std::vector<long double>&, long double, long double, long double), const OuterInterval& interval, long double left, long double right, long double absoluteH, long double absoluteD, long double relative, unsigned depth, unsigned maximumDepth, unsigned maximumEvaluations, unsigned& evaluations, unsigned& accepted, unsigned dimension, const std::vector<unsigned char>& requested, std::vector<long double>& total, std::vector<long double>& totalErrors, const OuterQuadratureRules& rules = OuterQuadratureRules(), SharedSurfacePanel* shared = nullptr, unsigned degree = 0, unsigned block = 0, unsigned surfaceBlocks = 0, OuterWorkForecast* forecast = nullptr, double pendingSiblingWork = 0) {
     QuadratureWarningScope warningScope(dimension == 2 ? "2D outer quadrature" : "3D outer quadrature");
+    // The initial endpoints are equally spaced in the transformed parameter.
+    if(depth == 0 && dimension == 2 && interval.mapping != 0 && !interval.logarithmic && rules.initialEndpointPanels2D > 1 && maximumDepth > 0) {
+      const unsigned panels = maximumDepth == 1 ? 2U : rules.initialEndpointPanels2D;
+      const unsigned startDepth = panels == 4 ? 2U : 1U;
+      const long double step = (right-left)/panels;
+      std::vector<long double> sums = total;
+      std::vector<long double> errors = totalErrors;
+      unsigned completed = accepted;
+      for(unsigned i = 0; i < panels; ++i) {
+        const long double sBegin = left+i*step;
+        const long double sEnd = i+1 == panels ? right : left+(i+1)*step;
+        if(!(sEnd > sBegin)) throw OuterQuadratureResolutionError("An initial 2D endpoint panel is below parameter resolution.");
+        SharedSurfacePanel* child = shared;
+        for(unsigned level = startDepth; level > 0 && child != nullptr; --level) {
+          if(child->children.empty() && surfaceBlocks != 0) child->children.resize(2);
+          child = child->children.empty() ? nullptr : &child->children[(i>>(level-1U)) & 1U];
+        }
+        Adaptive(context,sample,interval,sBegin,sEnd,absoluteH/panels,absoluteD/panels,relative,startDepth,maximumDepth,maximumEvaluations,evaluations,completed,dimension,requested,sums,errors,rules,child,degree,block,surfaceBlocks,forecast,pendingSiblingWork);
+      }
+      total.swap(sums);
+      totalErrors.swap(errors);
+      accepted = completed;
+      return;
+    }
     std::vector<unsigned char> active = requested;
     std::vector<long double> values, errors;
-    std::vector<long double> best(active.size(),std::numeric_limits<long double>::quiet_NaN());
-    std::vector<long double> bestErrors(active.size(),std::numeric_limits<long double>::infinity());
+    bool haveEstimate = false;
     const GaussKronrodRule& selected = GaussKronrodRules::Get(rules.Select(dimension,interval.mapping != 0));
     const bool logarithmic = interval.logarithmic && left == 0;
-    const bool budgetLimited = evaluations >= maximumEvaluations || maximumEvaluations-evaluations < (logarithmic ? 20U : selected.kronrod);
+    const unsigned count = active.size()/2;
+    const unsigned required = shared == nullptr ? 0U : (1U<<block) | (std::find(active.begin(),active.begin()+count,1) != active.begin()+count ? 1U : 0U);
+    const bool cached = shared != nullptr && shared->Covers(count,required);
+    const bool budgetLimited = !cached && (evaluations >= maximumEvaluations || maximumEvaluations-evaluations < (logarithmic ? 20U : selected.kronrod));
     const GaussKronrodRule& primary = budgetLimited ? GaussKronrodRules::Get(3) : selected;
+    const unsigned panelStart = evaluations;
+    const unsigned panelSlices = logarithmic && !budgetLimited ? 20U : primary.kronrod;
+    const unsigned ruleType = OuterWorkForecast::RuleType(interval,logarithmic);
+    if(forecast != nullptr && depth == 0) forecast->pendingSlices[ruleType] -= logarithmic ? 20U : selected.kronrod;
     bool reduce = interval.mapping != 0 && !Resolved(primary,interval,left,right);
     if(!reduce) {
       if(logarithmic && !budgetLimited) { ++Statistics(dimension).transformedPanels; ++Statistics(dimension).logarithmicPanels; }
       else if(interval.mapping == 0) { ++Statistics(dimension).regularPanels; ++Statistics(dimension).regularRulePanels[primary.index]; }
       else { ++Statistics(dimension).transformedPanels; ++Statistics(dimension).transformedRulePanels[primary.index]; }
-      try { const bool childAccuracy = Panel(primary,context,sample,interval,left,right,active,absoluteH,absoluteD,relative,maximumEvaluations,evaluations,dimension,false,logarithmic && !budgetLimited,values,errors); KeepBestQuadrature(values,errors,active,best,bestErrors); if(!childAccuracy) { ++Statistics(dimension).childResolutionFailures; reduce = true; } }
+      try {
+        bool childAccuracy = true;
+        if(cached) { shared->Read(degree,block,active,values,errors); ++Statistics(dimension).reusedPanels; }
+        else if(shared != nullptr && !budgetLimited && shared->moments <= count && surfaceBlocks != 0) {
+          const unsigned blocks = surfaceBlocks | (required & 1U);
+          std::vector<unsigned char> batch(5*count,0);
+          for(unsigned b = 0; b < 5; ++b) if(blocks & (1U<<b)) std::fill_n(batch.begin()+b*count,count,1);
+          shared->blocks = 0;
+          childAccuracy = Panel(primary,context,sample,interval,left,right,batch,absoluteH,absoluteD,relative,maximumEvaluations,evaluations,dimension,false,logarithmic,shared->values,shared->errors);
+          shared->moments = count;
+          shared->storedDegree = degree;
+          shared->Read(degree,block,active,values,errors);
+          if(childAccuracy) shared->blocks = blocks;
+        }
+        else childAccuracy = Panel(primary,context,sample,interval,left,right,active,absoluteH,absoluteD,relative,maximumEvaluations,evaluations,dimension,false,logarithmic && !budgetLimited,values,errors,forecast != nullptr && forecast->budget != nullptr ? forecast : nullptr,pendingSiblingWork);
+        if(forecast != nullptr && childAccuracy && !budgetLimited) {
+          forecast->sampledWork[ruleType] += evaluations-panelStart;
+          forecast->sampledSlices[ruleType] += panelSlices;
+        }
+        if(childAccuracy && !Accept(values,errors,absoluteH,absoluteD,relative,active,total,totalErrors,dimension)) { ++accepted; return; }
+        haveEstimate = true;
+        if(!childAccuracy) { ++Statistics(dimension).childResolutionFailures; reduce = true; }
+      }
       catch(const QuadratureAccuracyRetry&) { ++Statistics(dimension).childResolutionFailures; reduce = true; }
       catch(const OuterQuadratureResolutionError&) { ++Statistics(dimension).childResolutionFailures; reduce = true; }
     }
+    std::vector<long double> best(active.size(),std::numeric_limits<long double>::quiet_NaN());
+    std::vector<long double> bestErrors(active.size(),std::numeric_limits<long double>::infinity());
+    if(haveEstimate) KeepBestQuadrature(values,errors,active,best,bestErrors);
     if(reduce) {
       ++Statistics(dimension).coordinateCollapses;
       for(unsigned lower = primary.gauss/2U; lower > 0; lower /= 2U) {
@@ -231,7 +416,6 @@ public:
       ++accepted;
       return;
     }
-    if(!Accept(values,errors,absoluteH,absoluteD,relative,active,total,totalErrors,dimension)) { ++accepted; return; }
     std::vector<unsigned char> precisionLimited(active.size(),0);
     bool pending = false;
     for(unsigned n = 0; n < active.size(); ++n) if(active[n]) {
@@ -247,13 +431,25 @@ public:
       ++accepted;
       return;
     }
+    double rightWork = 0;
+    if(forecast != nullptr) {
+      const unsigned panelWork = evaluations-panelStart;
+      rightWork = static_cast<double>(panelWork)*selected.kronrod/panelSlices;
+      if(forecast->budget != nullptr) forecast->budget->CheckRemaining(panelWork+rightWork+pendingSiblingWork+forecast->PendingWork());
+      else if(panelWork+rightWork+pendingSiblingWork+forecast->PendingWork() > maximumEvaluations-evaluations) {
+        ++Statistics(dimension).predictedBudgetRetries;
+        throw PredictedBudgetExhaustion();
+      }
+    }
     ++Statistics(dimension).subdivisions;
     const std::vector<long double> savedTotal = total;
     const std::vector<long double> savedErrors = totalErrors;
     const unsigned savedAccepted = accepted;
     try {
-      Adaptive(context,sample,interval,left,middle,0.5L*absoluteH,0.5L*absoluteD,relative,depth+1U,maximumDepth,maximumEvaluations,evaluations,accepted,dimension,active,total,totalErrors,rules);
-      Adaptive(context,sample,interval,middle,right,0.5L*absoluteH,0.5L*absoluteD,relative,depth+1U,maximumDepth,maximumEvaluations,evaluations,accepted,dimension,active,total,totalErrors,rules);
+      if(shared != nullptr && shared->children.empty() && surfaceBlocks != 0) shared->children.resize(2);
+      SharedSurfacePanel* children = shared != nullptr && !shared->children.empty() ? shared->children.data() : nullptr;
+      Adaptive(context,sample,interval,left,middle,0.5L*absoluteH,0.5L*absoluteD,relative,depth+1U,maximumDepth,maximumEvaluations,evaluations,accepted,dimension,active,total,totalErrors,rules,children,degree,block,surfaceBlocks,forecast,pendingSiblingWork+rightWork);
+      Adaptive(context,sample,interval,middle,right,0.5L*absoluteH,0.5L*absoluteD,relative,depth+1U,maximumDepth,maximumEvaluations,evaluations,accepted,dimension,active,total,totalErrors,rules,children == nullptr ? nullptr : children+1,degree,block,surfaceBlocks,forecast,pendingSiblingWork);
     }
     catch(const OuterQuadratureResolutionError&) {
       for(unsigned n = 0; n < active.size(); ++n) if(active[n]) { total[n] = savedTotal[n]; totalErrors[n] = savedErrors[n]; }

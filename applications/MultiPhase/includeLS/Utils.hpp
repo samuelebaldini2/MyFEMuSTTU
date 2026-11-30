@@ -78,6 +78,7 @@ void InitializeSurfaceQuadrature(Mesh& mesh) {
   for(unsigned geometry = 0; geometry < 6; ++geometry) if(globalGeometry[geometry]) { surfaceRules[geometry].reset(new CutFemWeight_LS<TypeIO,SurfaceFitPrecision>(static_cast<GeomElType>(geometry),surfaceMomentOrder,"legendre")); surfaceRules[geometry]->SetDirectionValidation(0); surfaceRules[geometry]->SetOuterQuadratureRules(surfaceQuadratureRules); }
   initializedSurfaceOrder = surfaceMomentOrder;
   initializedSurfaceRules = surfaceQuadratureRules;
+  if(rule->GetDimension() == 3) rule->SetSpatialFallback(true, 50000);
   surfaceFem.reset(new Fem(2U*surfaceMomentOrder,mesh.GetDimension()));
 }
 

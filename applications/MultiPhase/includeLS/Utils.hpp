@@ -153,12 +153,129 @@ void ProjectSolution(MultiLevelSolution &mlSol0 /* target */, MultiLevelSolution
                      const double time = 0.,
                      const double period = 0.);
 
-std::unique_ptr<NumericVector> ComputePressureGPAnchoredElements(
-  MultiLevelSolution& mlSol,
-  const std::string& CName,
-  const bool P1,
-  const unsigned level,
-  const unsigned levelC) {
+                     bool IsPhasePresentOnFace(
+    Mesh& msh,
+    NumericVector& psi,
+    const unsigned psiType,
+    const unsigned iel,
+    const unsigned iface,
+    const bool P1) {
+
+  const unsigned nFaceDof =
+      msh.GetElementFaceDofNumber(
+          iel, iface, psiType);
+
+  std::vector<double> facePsi(nFaceDof);
+
+  const double sign = P1 ? 1. : -1.;
+
+  bool allZero = true;
+
+  for(unsigned i = 0; i < nFaceDof; ++i) {
+
+    const unsigned localDof =
+        msh.GetLocalFaceVertexIndex(
+            iel, iface, i);
+
+    const unsigned globalDof =
+        msh.GetSolutionDof(
+            localDof, iel, psiType);
+
+    facePsi[i] = sign * psi(globalDof);
+
+    if(!std::isfinite(facePsi[i])) {
+
+      std::cerr
+          << "Nonfinite face level set"
+          << ", element = " << iel
+          << ", face = " << iface
+          << std::endl;
+
+      MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+
+    // A strictly positive nodal value is sufficient.
+    if(facePsi[i] != 0.) allZero = false;
+  }
+
+  for(const double value : facePsi) {
+    if(value > 0.) return true;
+  }
+
+  if(allZero) return false;
+
+  // QUAD9: exact maximum of the quadratic edge polynomial.
+  if(msh.GetDimension() == 2 && nFaceDof == 3) {
+
+    const long double f0 = facePsi[0];
+    const long double f1 = facePsi[1];
+    const long double fm = facePsi[2];
+
+    // p(xi) = a*xi^2 + b*xi + c, xi in [-1,1].
+    const long double a = 0.5L * (f0 + f1) - fm;
+    const long double b = 0.5L * (f1 - f0);
+    const long double c = fm;
+
+    long double maximum = std::max(f0, f1);
+
+    if(a < 0.) {
+
+      const long double xi = -b / (2.L * a);
+
+      if(xi > -1.L && xi < 1.L) {
+
+        const long double value =
+            (a * xi + b) * xi + c;
+
+        maximum = std::max(maximum, value);
+      }
+    }
+
+    return maximum > 0.L;
+  }
+
+  // HEX27: polynomial classification of the QUAD9 face.
+  if(msh.GetDimension() == 3 && nFaceDof == 9) {
+
+    CutFemLevelSetData faceData(
+        QUAD, facePsi, 12);
+
+    if(faceData.GetPhase() == -1)
+      return false;
+
+    const auto& bernstein =
+        faceData.GetBernsteinCoefficients();
+
+    if(*std::max_element(
+           bernstein.begin(),
+           bernstein.end()) <= 0.L) {
+
+      return false;
+    }
+
+    // Retain connectivity in uncertified cases.
+    // Avoid deleting potentially physical interfaces.
+    return true;
+  }
+
+  std::cerr << "Unsupported face geometry"
+            << ", element = " << iel
+            << ", face DOFs = " << nFaceDof
+            << std::endl;
+
+  MPI_Abort(MPI_COMM_WORLD, 1);
+
+  return false;
+}
+
+std::unique_ptr<NumericVector>
+ComputePressureGPAnchoredElements(
+    MultiLevelSolution& mlSol,
+    const std::string& CName,
+    const bool P1,
+    const unsigned level,
+    const unsigned levelC,
+    const std::string* geometricPsiName = nullptr)  {
 
   Mesh* msh = mlSol.GetMultilevelMesh()->GetLevel(level);
   elem* el = msh->el;
@@ -170,6 +287,21 @@ std::unique_ptr<NumericVector> ComputePressureGPAnchoredElements(
 
   Solution* sol = mlSol.GetSolutionLevel(level);
   NumericVector* solC = sol->_Sol[cIndex];
+
+  NumericVector* solPsi = nullptr;
+
+  unsigned psiType = 0;
+
+  if(geometricPsiName != nullptr) {
+
+    const unsigned psiIndex =
+        mlSol.GetIndex(
+            geometricPsiName->c_str());
+
+    psiType = mlSol.GetSolutionType(psiIndex);
+
+    solPsi = sol->_Sol[psiIndex];
+  }
 
   auto flag = [&](const unsigned ielLevel, const double C) -> bool {
     if(ielLevel != levelC) return false;
@@ -303,7 +435,12 @@ std::unique_ptr<NumericVector> ComputePressureGPAnchoredElements(
 
           if(iproc != kproc) continue;
 
-          const bool gpFace = eFlag2 > 0 && (eFlag1 == 2 || eFlag2 == 2);
+          bool gpFace =eFlag2 > 0 &&(eFlag1 == 2 || eFlag2 == 2);
+
+          if(gpFace && solPsi != nullptr) {
+
+            gpFace = IsPhasePresentOnFace(*msh,*solPsi,psiType,iel,iface,P1);
+          }
 
           if(!gpFace) continue;
 
@@ -336,7 +473,14 @@ std::unique_ptr<NumericVector> ComputePressureGPAnchoredElements(
   return gpAnchored;
 }
 
-void ReclassifyUnsupportedPressureCells(MultiLevelSolution& mlSol, const std::string& CName, const unsigned level, const unsigned levelC, NumericVector* targetFlags = nullptr) {
+// void ReclassifyUnsupportedPressureCells(MultiLevelSolution& mlSol, const std::string& CName, const unsigned level, const unsigned levelC, NumericVector* targetFlags = nullptr) {
+void ReclassifyUnsupportedPressureCells(
+    MultiLevelSolution& mlSol,
+    const std::string& CName,
+    const unsigned level,
+    const unsigned levelC,
+    NumericVector* targetFlags = nullptr,
+    const std::string* geometricPsiName = nullptr) {
 
   Mesh* msh = mlSol.GetMultilevelMesh()->GetLevel(level);
 
@@ -347,8 +491,26 @@ void ReclassifyUnsupportedPressureCells(MultiLevelSolution& mlSol, const std::st
   Solution* sol = mlSol.GetSolutionLevel(level);
   NumericVector* solC = sol->_Sol[cIndex];
 
-  auto anchoredP1 = ComputePressureGPAnchoredElements(mlSol, CName, true, level, levelC);
-  auto anchoredP2 = ComputePressureGPAnchoredElements(mlSol, CName, false, level, levelC);
+  // auto anchoredP1 = ComputePressureGPAnchoredElements(mlSol, CName, true, level, levelC);
+  // auto anchoredP2 = ComputePressureGPAnchoredElements(mlSol, CName, false, level, levelC);
+
+  auto anchoredP1 =
+    ComputePressureGPAnchoredElements(
+        mlSol,
+        CName,
+        true,
+        level,
+        levelC,
+        geometricPsiName);
+
+auto anchoredP2 =
+    ComputePressureGPAnchoredElements(
+        mlSol,
+        CName,
+        false,
+        level,
+        levelC,
+        geometricPsiName);
 
   unsigned localToP1 = 0;
   unsigned localToP2 = 0;
@@ -386,20 +548,41 @@ void ReclassifyUnsupportedPressureCells(MultiLevelSolution& mlSol, const std::st
 
   MPI_Allreduce(localCounts, globalCounts, 3, MPI_UNSIGNED, MPI_SUM, PETSC_COMM_WORLD);
 
-  if(iproc == 0) {
+if(iproc == 0) {
+
+  std::cout
+      << "Pressure cell reclassification:"
+      << " mesh level = " << level
+      << ", refinement level = " << levelC
+      << ", connectivity = "
+      << (geometricPsiName != nullptr
+          ? "geometric"
+          : "ghost penalty")
+      << ", correction = "
+      << (targetFlags != nullptr
+          ? "level set"
+          : "pressure")
+      << ", to P1 = " << globalCounts[0]
+      << ", to P2 = " << globalCounts[1]
+      << ", ambiguous = " << globalCounts[2]
+      << std::endl;
+}
+
+ if(globalCounts[2] > 0) {
+
+  if(targetFlags == nullptr) {
+
+    throw std::runtime_error(
+        "Cannot reclassify cut cells unsupported in both phases.");
+  }
+  else if(iproc == 0) {
+
     std::cout
-        << "Pressure cell reclassification:"
-        << " to P1 = " << globalCounts[0]
-        << ", to P2 = " << globalCounts[1]
-        << ", ambiguous = " << globalCounts[2]
+        << "WARNING: skipping ambiguous geometric cells = "
+        << globalCounts[2]
         << std::endl;
   }
-
-  if(globalCounts[2] > 0) {
-    throw std::runtime_error(
-      "Cannot reclassify cut cells unsupported in both phases."
-    );
-  }
+}
 
   for(unsigned iel = msh->_elementOffset[iproc]; iel < msh->_elementOffset[iproc + 1]; ++iel) {
 
@@ -1188,14 +1371,15 @@ unsigned CheckCutCellRefinementBand(
 
   return globalInvalid;
 }
-
+ 
 bool ReclassifyUnsupportedPressureCells(
     MultiLevelSolution& mlSol,
     const std::string& cName,
     const unsigned level,
     const std::string& psiName,
     const unsigned levelF,
-    const double psiFill) {
+    const double psiFill,
+    const bool geometricConnectivity = false) {
 
   MultiLevelMesh& mlMsh = *mlSol.GetMultilevelMesh();
 
@@ -1206,6 +1390,12 @@ bool ReclassifyUnsupportedPressureCells(
 
     throw std::runtime_error(
         "Invalid level-set correction parameters");
+  }
+
+  if(geometricConnectivity && level != levelF) {
+
+    throw std::runtime_error(
+        "Geometric connectivity requires the finest level");
   }
 
   const unsigned cIndex =
@@ -1224,9 +1414,7 @@ bool ReclassifyUnsupportedPressureCells(
   auto* solC =
       mlSol.GetSolutionLevel(level)->_Sol[cIndex];
 
-  // ==================================================
-  // 1. Detect unsupported cells at the requested level.
-  // ==================================================
+  // Detect unsupported elements.
 
   auto flag = NumericVector::build();
 
@@ -1234,7 +1422,12 @@ bool ReclassifyUnsupportedPressureCells(
   flag->zero();
 
   ReclassifyUnsupportedPressureCells(
-      mlSol, cName, level, level, flag.get());
+      mlSol,
+      cName,
+      level,
+      level,
+      flag.get(),
+      geometricConnectivity ? &psiName : nullptr);
 
   unsigned localRemoved = 0;
 
@@ -1254,11 +1447,20 @@ bool ReclassifyUnsupportedPressureCells(
       1, MPI_UNSIGNED, MPI_SUM,
       MPI_COMM_WORLD);
 
+  if(iproc == 0) {
+
+    std::cout
+        << "Level-set correction:"
+        << " detection level = " << level
+        << ", geometric connectivity = "
+        << geometricConnectivity
+        << ", unsupported cells = " << globalRemoved
+        << std::endl;
+  }
+
   if(globalRemoved == 0) return true;
 
-  // ==================================================
-  // 2. Propagate flags from level to levelF.
-  // ==================================================
+  // Propagate correction flags to the finest mesh.
 
   for(unsigned l = level; l < levelF; ++l) {
 
@@ -1301,20 +1503,16 @@ bool ReclassifyUnsupportedPressureCells(
     flag.swap(childFlag);
   }
 
-  // ==================================================
-  // 3. Save the original fine-grid level set.
-  // ==================================================
-
   Mesh& mshF = *mlMsh.GetLevel(levelF);
 
   auto* solPsi =
       mlSol.GetSolutionLevel(levelF)->_Sol[psiIndex];
 
-  auto originalPsi = NumericVector::build();
+  const unsigned first =
+      solPsi->first_local_index();
 
-  originalPsi->init(*solPsi);
-  *originalPsi = *solPsi;
-  originalPsi->close();
+  const unsigned last =
+      solPsi->last_local_index();
 
   auto MakePsiVector = [&]() {
 
@@ -1327,331 +1525,658 @@ bool ReclassifyUnsupportedPressureCells(
   };
 
   // ==================================================
-  // 4. Identify all DOFs belonging to marked elements.
+  // Attempt a correction on a selected group of cells.
   // ==================================================
 
-  auto positive = MakePsiVector();
-  auto negative = MakePsiVector();
+  auto TryCorrection = [&](
+      NumericVector* activeFlag,
+      const bool constantFill) -> bool {
 
-  unsigned localFineCells = 0;
+    // Save the current level set.
+    // Previously accepted corrections are preserved.
 
-  for(unsigned iel = mshF._elementOffset[iproc];
-      iel < mshF._elementOffset[iproc + 1]; ++iel) {
+    auto originalPsi = NumericVector::build();
 
-    const double sign = (*flag)(iel);
+    originalPsi->init(*solPsi);
+    *originalPsi = *solPsi;
+    originalPsi->close();
 
-    if(std::fabs(sign) < 0.5) continue;
+    // Identify DOFs requiring positive or negative Psi.
 
-    ++localFineCells;
+    auto positive = MakePsiVector();
+    auto negative = MakePsiVector();
 
-    const unsigned nDof =
-        mshF.GetElementDofNumber(iel, psiType);
+    unsigned localFineCells = 0;
 
-    for(unsigned i = 0; i < nDof; ++i) {
+    for(unsigned iel = mshF._elementOffset[iproc];
+        iel < mshF._elementOffset[iproc + 1]; ++iel) {
 
-      const unsigned dof =
-          mshF.GetSolutionDof(i, iel, psiType);
+      const double sign = (*activeFlag)(iel);
 
-      if(sign > 0.) {
-        positive->add(dof, 1.);
-      }
-      else {
-        negative->add(dof, 1.);
-      }
-    }
-  }
+      if(std::fabs(sign) < 0.5) continue;
 
-  positive->close();
-  negative->close();
+      ++localFineCells;
 
-  unsigned globalFineCells = 0;
+      const unsigned nDof =
+          mshF.GetElementDofNumber(iel, psiType);
 
-  MPI_Allreduce(
-      &localFineCells,
-      &globalFineCells,
-      1, MPI_UNSIGNED, MPI_SUM,
-      MPI_COMM_WORLD);
+      for(unsigned i = 0; i < nDof; ++i) {
 
-  const unsigned first = solPsi->first_local_index();
-  const unsigned last = solPsi->last_local_index();
+        const unsigned dof =
+            mshF.GetSolutionDof(i, iel, psiType);
 
-  // ==================================================
-  // 5. Check for incompatible phase constraints.
-  // ==================================================
-
-  unsigned localConflict = 0;
-
-  for(unsigned i = first; i < last; ++i) {
-
-    if((*positive)(i) > 0.5 &&
-       (*negative)(i) > 0.5) {
-
-      ++localConflict;
-    }
-  }
-
-  unsigned globalConflict = 0;
-
-  MPI_Allreduce(
-      &localConflict,
-      &globalConflict,
-      1, MPI_UNSIGNED, MPI_SUM,
-      MPI_COMM_WORLD);
-
-  if(globalConflict > 0) {
-
-    if(iproc == 0) {
-
-      std::cout
-          << "Level-set correction rejected:"
-          << " detection level = " << level
-          << ", conflicting DOFs = " << globalConflict
-          << std::endl;
-    }
-
-    return false;
-  }
-
-  // ==================================================
-  // 6. Compute correction increments.
-  // ==================================================
-
-  auto delta = MakePsiVector();
-
-  for(unsigned i = first; i < last; ++i) {
-
-    if((*positive)(i) > 0.5) {
-
-      delta->set(i, psiFill - (*originalPsi)(i));
-    }
-    else if((*negative)(i) > 0.5) {
-
-      delta->set(i, -psiFill - (*originalPsi)(i));
-    }
-  }
-
-  delta->close();
-
-  // ==================================================
-  // 7. Account for AMR hanging nodes.
-  // ==================================================
-
-  auto hanging = MakePsiVector();
-  auto hangingDelta = MakePsiVector();
-
-  const auto& restriction =
-      mshF.GetAmrRestrictionMap().at(psiType);
-
-  for(const auto& row : restriction) {
-
-    const unsigned master = row.first;
-
-    if(master < first || master >= last) continue;
-
-    const auto diagonal = row.second.find(master);
-
-    if(diagonal == row.second.end()) continue;
-
-    if(diagonal->second == 0.) {
-
-      hanging->add(master, 1.);
-
-      continue;
-    }
-
-    for(const auto& entry : row.second) {
-
-      const unsigned slave = entry.first;
-      const double coefficient = entry.second;
-
-      if(slave == master ||
-         coefficient == 0.) continue;
-
-      hanging->add(slave, 1.);
-
-      if((*delta)(master) != 0.) {
-
-        hangingDelta->add(
-            slave,
-            coefficient * (*delta)(master));
-      }
-    }
-  }
-
-  hanging->close();
-  hangingDelta->close();
-
-  // ==================================================
-  // 8. Apply the correction.
-  // ==================================================
-
-  for(unsigned i = first; i < last; ++i) {
-
-    const double change =
-        ((*hanging)(i) > 0.5)
-        ? (*hangingDelta)(i)
-        : (*delta)(i);
-
-    if(change != 0.) {
-
-      solPsi->set(
-          i, (*originalPsi)(i) + change);
-    }
-  }
-
-  solPsi->close();
-
-  // ==================================================
-  // 9. Verify the geometry of all affected elements.
-  // ==================================================
-
-  unsigned localInvalid = 0;
-
-  for(unsigned iel = mshF._elementOffset[iproc];
-      iel < mshF._elementOffset[iproc + 1]; ++iel) {
-
-    const unsigned nDof =
-        mshF.GetElementDofNumber(iel, psiType);
-
-    const GeomElType geom =
-        static_cast<GeomElType>(
-            mshF.GetElementType(iel));
-
-    std::vector<double> oldPsi(nDof);
-    std::vector<double> newPsi(nDof);
-
-    bool modified = false;
-    bool finite = true;
-
-    for(unsigned i = 0; i < nDof; ++i) {
-
-      const unsigned dof =
-          mshF.GetSolutionDof(i, iel, psiType);
-
-      oldPsi[i] = (*originalPsi)(dof);
-      newPsi[i] = (*solPsi)(dof);
-
-      if(oldPsi[i] != newPsi[i]) {
-        modified = true;
-      }
-
-      if(!std::isfinite(newPsi[i])) {
-        finite = false;
-      }
-    }
-
-    const double target = (*flag)(iel);
-
-    if(!modified && std::fabs(target) < 0.5) {
-      continue;
-    }
-
-    if(!finite) {
-
-      ++localInvalid;
-
-      continue;
-    }
-
-    try {
-
-      const int newPhase =
-          CutFemLevelSetData(
-              geom, newPsi, 12).GetPhase();
-
-      if(target > 0.5) {
-
-        if(newPhase != 1) {
-          ++localInvalid;
+        if(sign > 0.) {
+          positive->add(dof, 1.);
+        }
+        else {
+          negative->add(dof, 1.);
         }
       }
-      else if(target < -0.5) {
+    }
 
-        if(newPhase != -1) {
-          ++localInvalid;
+    positive->close();
+    negative->close();
+
+    unsigned globalFineCells = 0;
+
+    MPI_Allreduce(
+        &localFineCells,
+        &globalFineCells,
+        1, MPI_UNSIGNED, MPI_SUM,
+        MPI_COMM_WORLD);
+
+    if(globalFineCells == 0) return true;
+
+    // Check incompatible phase constraints.
+
+    unsigned localConflict = 0;
+
+    for(unsigned i = first; i < last; ++i) {
+
+      if((*positive)(i) > 0.5 &&
+         (*negative)(i) > 0.5) {
+
+        ++localConflict;
+      }
+    }
+
+    unsigned globalConflict = 0;
+
+    MPI_Allreduce(
+        &localConflict,
+        &globalConflict,
+        1, MPI_UNSIGNED, MPI_SUM,
+        MPI_COMM_WORLD);
+
+    if(globalConflict > 0) {
+
+      if(iproc == 0) {
+
+        std::cout
+            << "Level-set correction rejected:"
+            << " detection level = " << level
+            << ", conflicting DOFs = " << globalConflict
+            << std::endl;
+      }
+
+      return false;
+    }
+
+    // Compute the correction increments.
+    //
+    // constantFill == false:
+    // Modify only DOFs with the wrong sign.
+    //
+    // constantFill == true:
+    // Impose a constant positive or negative value.
+
+    auto delta = MakePsiVector();
+
+    const double epsPsi = 1.e-3 * psiFill;
+
+    for(unsigned i = first; i < last; ++i) {
+
+      const double oldValue = (*originalPsi)(i);
+
+      double newValue = oldValue;
+
+      if((*positive)(i) > 0.5) {
+
+        if(constantFill) {
+
+          newValue = psiFill;
+        }
+        else if(oldValue <= 0.) {
+
+          newValue = epsPsi;
         }
       }
-      else {
+      else if((*negative)(i) > 0.5) {
+
+        if(constantFill) {
+
+          newValue = -psiFill;
+        }
+        else if(oldValue >= 0.) {
+
+          newValue = -epsPsi;
+        }
+      }
+
+      if(newValue != oldValue) {
+
+        delta->set(i, newValue - oldValue);
+      }
+    }
+
+    delta->close();
+
+    // Account for AMR hanging nodes.
+
+    auto hanging = MakePsiVector();
+    auto hangingDelta = MakePsiVector();
+
+    const auto& restriction =
+        mshF.GetAmrRestrictionMap().at(psiType);
+
+    for(const auto& row : restriction) {
+
+      const unsigned master = row.first;
+
+      if(master < first || master >= last)
+        continue;
+
+      const auto diagonal =
+          row.second.find(master);
+
+      if(diagonal == row.second.end())
+        continue;
+
+      if(diagonal->second == 0.) {
+
+        hanging->add(master, 1.);
+
+        continue;
+      }
+
+      const double masterDelta =
+          (*delta)(master);
+
+      for(const auto& entry : row.second) {
+
+        const unsigned slave = entry.first;
+        const double coefficient = entry.second;
+
+        if(slave == master ||
+           coefficient == 0.) continue;
+
+        hanging->add(slave, 1.);
+
+        if(masterDelta != 0.) {
+
+          hangingDelta->add(
+              slave,
+              coefficient * masterDelta);
+        }
+      }
+    }
+
+    hanging->close();
+    hangingDelta->close();
+
+    // Apply the correction.
+
+    for(unsigned i = first; i < last; ++i) {
+
+      const double change =
+          ((*hanging)(i) > 0.5)
+          ? (*hangingDelta)(i)
+          : (*delta)(i);
+
+      if(change != 0.) {
+
+        solPsi->set(
+            i, (*originalPsi)(i) + change);
+      }
+    }
+
+    solPsi->close();
+
+    // Verify the resulting level-set polynomials.
+
+    unsigned localInvalid = 0;
+
+    for(unsigned iel = mshF._elementOffset[iproc];
+        iel < mshF._elementOffset[iproc + 1]; ++iel) {
+
+      const unsigned nDof =
+          mshF.GetElementDofNumber(iel, psiType);
+
+      const GeomElType geom =
+          static_cast<GeomElType>(
+              mshF.GetElementType(iel));
+
+      std::vector<double> oldPsi(nDof);
+      std::vector<double> newPsi(nDof);
+
+      bool modified = false;
+      bool finite = true;
+
+      for(unsigned i = 0; i < nDof; ++i) {
+
+        const unsigned dof =
+            mshF.GetSolutionDof(i, iel, psiType);
+
+        oldPsi[i] = (*originalPsi)(dof);
+        newPsi[i] = (*solPsi)(dof);
+
+        if(oldPsi[i] != newPsi[i]) {
+          modified = true;
+        }
+
+        if(!std::isfinite(newPsi[i])) {
+          finite = false;
+        }
+      }
+
+      const double target = (*activeFlag)(iel);
+
+      if(!modified && std::fabs(target) < 0.5)
+        continue;
+
+      if(!finite) {
+
+        std::cerr
+            << "Level-set correction failure:"
+            << " rank = " << iproc
+            << ", element = " << iel
+            << ", reason = nonfinite values"
+            << std::endl;
+
+        ++localInvalid;
+
+        continue;
+      }
+
+      try {
 
         const int oldPhase =
             CutFemLevelSetData(
                 geom, oldPsi, 12).GetPhase();
 
-        // Preserve unmarked physical interfaces.
-        if(oldPhase == 0 && modified) {
+        const int newPhase =
+            CutFemLevelSetData(
+                geom, newPsi, 12).GetPhase();
 
-          ++localInvalid;
+        std::string reason;
+
+        if(target > 0.5) {
+
+          if(newPhase != 1) {
+
+            reason =
+                "target element not fully positive";
+          }
         }
-        else if(oldPhase != newPhase) {
+        else if(target < -0.5) {
+
+          if(newPhase != -1) {
+
+            reason =
+                "target element not fully negative";
+          }
+        }
+        else {
+
+          // Preserve unrelated physical interfaces.
+
+          if(oldPhase == 0 && modified) {
+
+            reason =
+                "unmarked cut element modified";
+          }
+          else if(oldPhase != newPhase) {
+
+            reason =
+                "unmarked element changed phase";
+          }
+        }
+
+        if(!reason.empty()) {
+
+          std::cerr
+              << "Level-set correction failure:"
+              << " rank = " << iproc
+              << ", detection level = " << level
+              << ", element = " << iel
+              << ", element level = "
+              << mshF.el->GetElementLevel(iel)
+              << ", constant fill = " << constantFill
+              << ", target = " << target
+              << ", old phase = " << oldPhase
+              << ", new phase = " << newPhase
+              << ", reason = " << reason
+              << std::endl;
 
           ++localInvalid;
         }
       }
+      catch(const std::exception& error) {
+
+        std::cerr
+            << "Level-set classification failure:"
+            << " rank = " << iproc
+            << ", element = " << iel
+            << ", error = " << error.what()
+            << std::endl;
+
+        ++localInvalid;
+      }
     }
-    catch(const std::exception& error) {
 
-      std::cerr
-          << "Level-set classification failure:"
-          << " element = " << iel
-          << ", error = " << error.what()
-          << std::endl;
+    unsigned globalInvalid = 0;
 
-      ++localInvalid;
+    MPI_Allreduce(
+        &localInvalid,
+        &globalInvalid,
+        1, MPI_UNSIGNED, MPI_SUM,
+        MPI_COMM_WORLD);
+
+    // Reject only the current correction attempt.
+
+    if(globalInvalid > 0) {
+
+      *solPsi = *originalPsi;
+      solPsi->close();
+
+      if(iproc == 0) {
+
+        std::cout
+            << "Level-set correction rejected:"
+            << " detection level = " << level
+            << ", constant fill = " << constantFill
+            << ", targeted fine cells = " << globalFineCells
+            << ", invalid elements = " << globalInvalid
+            << std::endl;
+      }
+
+      return false;
     }
-  }
 
-  unsigned globalInvalid = 0;
+    // Accept the correction and update C.
 
-  MPI_Allreduce(
-      &localInvalid,
-      &globalInvalid,
-      1, MPI_UNSIGNED, MPI_SUM,
-      MPI_COMM_WORLD);
+    UpdateColorFunction(mlSol, psiName, cName);
 
-  // ==================================================
-  // 10. Restore the original field if necessary.
-  // ==================================================
+    if(level < levelF) {
 
-  if(globalInvalid > 0) {
-
-    *solPsi = *originalPsi;
-    solPsi->close();
+      RestrictPWDCField(
+          mlSol, cName, level, levelF);
+    }
 
     if(iproc == 0) {
 
       std::cout
-          << "Level-set correction rejected:"
+          << "Level-set correction accepted:"
           << " detection level = " << level
-          << ", invalid elements = " << globalInvalid
+          << ", constant fill = " << constantFill
+          << ", targeted fine cells = " << globalFineCells
           << std::endl;
     }
 
-    return false;
+    return true;
+
+  }; // End of TryCorrection.
+
+  // ==================================================
+  // Attempt 1: minimal correction of all marked cells.
+  // ==================================================
+
+  if(TryCorrection(flag.get(), false)) {
+
+    return true;
   }
 
   // ==================================================
-  // 11. Rebuild C from the corrected level set.
+  // Attempt 2: constant filling of all marked cells.
   // ==================================================
 
-  UpdateColorFunction(mlSol, psiName, cName);
+  if(TryCorrection(flag.get(), true)) {
 
-  if(level < levelF) {
+    return true;
+  }
 
-    RestrictPWDCField(
-        mlSol, cName, level, levelF);
+  // ==================================================
+  // Fallback: identify independent connected groups.
+  // ==================================================
+
+  const unsigned nprocs = mshF.n_processors();
+
+  // Pack only marked elements and their global DOFs.
+  //
+  // Layout:
+  // [element ID, number of DOFs, DOF IDs...]
+
+  std::vector<unsigned> localData;
+
+  for(unsigned iel = mshF._elementOffset[iproc];
+      iel < mshF._elementOffset[iproc + 1]; ++iel) {
+
+    if(std::fabs((*flag)(iel)) < 0.5)
+      continue;
+
+    const unsigned nDof =
+        mshF.GetElementDofNumber(iel, psiType);
+
+    localData.push_back(iel);
+    localData.push_back(nDof);
+
+    for(unsigned i = 0; i < nDof; ++i) {
+
+      localData.push_back(
+          mshF.GetSolutionDof(i, iel, psiType));
+    }
+  }
+
+  // Union-find data structures.
+
+  std::map<unsigned, unsigned> parent;
+
+  std::map<unsigned, unsigned> dofToElement;
+
+  auto FindRoot = [&](unsigned iel) {
+
+    while(parent.at(iel) != iel) {
+
+      parent[iel] =
+          parent.at(parent.at(iel));
+
+      iel = parent.at(iel);
+    }
+
+    return iel;
+  };
+
+  // Communicate marked elements.
+  // Every processor builds the same connected groups.
+
+  for(unsigned kproc = 0;
+      kproc < nprocs; ++kproc) {
+
+    unsigned count = 0;
+
+    if(iproc == kproc) {
+
+      count =
+          static_cast<unsigned>(localData.size());
+    }
+
+    MPI_Bcast(
+        &count,
+        1,
+        MPI_UNSIGNED,
+        kproc,
+        MPI_COMM_WORLD);
+
+    std::vector<unsigned> data(count);
+
+    if(iproc == kproc) {
+
+      data = localData;
+    }
+
+    MPI_Bcast(
+        data.data(),
+        count,
+        MPI_UNSIGNED,
+        kproc,
+        MPI_COMM_WORLD);
+
+    unsigned pos = 0;
+
+    while(pos < count) {
+
+      const unsigned iel = data[pos++];
+
+      const unsigned nDof = data[pos++];
+
+      parent[iel] = iel;
+
+      for(unsigned i = 0; i < nDof; ++i) {
+
+        const unsigned dof = data[pos++];
+
+        auto result =
+            dofToElement.emplace(dof, iel);
+
+        if(!result.second) {
+
+          const unsigned other =
+              result.first->second;
+
+          const unsigned root1 =
+              FindRoot(iel);
+
+          const unsigned root2 =
+              FindRoot(other);
+
+          if(root1 != root2) {
+
+            parent[root1] = root2;
+          }
+        }
+      }
+    }
+  }
+
+  // Collect elements belonging to each group.
+
+  std::map<unsigned, std::vector<unsigned>> groups;
+
+  for(const auto& entry : parent) {
+
+    const unsigned iel = entry.first;
+
+    const unsigned root = FindRoot(iel);
+
+    groups[root].push_back(iel);
   }
 
   if(iproc == 0) {
 
     std::cout
-        << "Level-set correction accepted:"
+        << "Level-set correction fallback:"
         << " detection level = " << level
-        << ", unsupported cells = " << globalRemoved
-        << ", targeted fine cells = " << globalFineCells
+        << ", connected groups = " << groups.size()
         << std::endl;
   }
 
-  return true;
+  // If only one group exists, both correction
+  // strategies have already failed.
+
+  if(groups.size() <= 1) {
+
+    return false;
+  }
+
+  // ==================================================
+  // Correct each group independently.
+  // ==================================================
+
+  unsigned acceptedGroups = 0;
+  unsigned rejectedGroups = 0;
+
+  unsigned acceptedCells = 0;
+  unsigned rejectedCells = 0;
+
+  for(const auto& group : groups) {
+
+    auto groupFlag = NumericVector::build();
+
+    groupFlag->init(*flag);
+    groupFlag->zero();
+
+    for(const unsigned iel : group.second) {
+
+      if(iel >= mshF._elementOffset[iproc] &&
+         iel < mshF._elementOffset[iproc + 1]) {
+
+        groupFlag->set(iel, (*flag)(iel));
+      }
+    }
+
+    groupFlag->close();
+
+    if(iproc == 0) {
+
+      std::cout
+          << "Correcting level-set group:"
+          << " ID = " << group.first
+          << ", cells = " << group.second.size()
+          << std::endl;
+    }
+
+    // First try minimal correction.
+
+    bool accepted =
+        TryCorrection(groupFlag.get(), false);
+
+    // If necessary, try constant filling.
+
+    if(!accepted) {
+
+      accepted =
+          TryCorrection(groupFlag.get(), true);
+    }
+
+    if(accepted) {
+
+      ++acceptedGroups;
+
+      acceptedCells +=
+          static_cast<unsigned>(group.second.size());
+    }
+    else {
+
+      ++rejectedGroups;
+
+      rejectedCells +=
+          static_cast<unsigned>(group.second.size());
+    }
+  }
+
+  if(iproc == 0) {
+
+    std::cout
+        << "Level-set component correction:"
+        << " detection level = " << level
+        << ", accepted groups = " << acceptedGroups
+        << ", rejected groups = " << rejectedGroups
+        << ", accepted fine cells = " << acceptedCells
+        << ", rejected fine cells = " << rejectedCells
+        << std::endl;
+  }
+
+  return rejectedGroups == 0;
 }
 
 void RemoveUnsupportedInterfaces(
@@ -1667,9 +2192,7 @@ void RemoveUnsupportedInterfaces(
       mlSol.GetMultilevelMesh()
            ->GetLevel(levelF)->processor_id();
 
-  // ==================================================
-  // 1. Detect and remove unsupported fine-grid cells.
-  // ==================================================
+  // Fine-grid geometric connectivity.
 
   const bool fineAccepted =
       ReclassifyUnsupportedPressureCells(
@@ -1678,29 +2201,25 @@ void RemoveUnsupportedInterfaces(
           levelF,
           psiName,
           levelF,
-          hF);
+          hF,
+          true);
 
   if(!fineAccepted && iproc == 0) {
 
     std::cout
-        << "WARNING: fine-grid interface removal rejected"
+        << "WARNING: incomplete fine-grid interface removal"
         << std::endl;
   }
 
-  // Both criteria coincide when levelC == levelF.
-  if(levelC == levelF) return;
+  // Restrict the updated geometric classification.
 
-  // ==================================================
-  // 2. Rebuild the coarse classification.
-  // ==================================================
+  if(levelC < levelF) {
 
-  RestrictPWDCField(
-      mlSol, cName, levelC, levelF);
+    RestrictPWDCField(
+        mlSol, cName, levelC, levelF);
+  }
 
-  // ==================================================
-  // 3. Detect unsupported coarse cells and correct
-  //    all their fine-grid descendants.
-  // ==================================================
+  // Coarse-grid ghost penalty connectivity.
 
   const bool coarseAccepted =
       ReclassifyUnsupportedPressureCells(
@@ -1709,12 +2228,13 @@ void RemoveUnsupportedInterfaces(
           levelC,
           psiName,
           levelF,
-          hC);
+          hC,
+          false);
 
   if(!coarseAccepted && iproc == 0) {
 
     std::cout
-        << "WARNING: coarse-grid interface removal rejected"
+        << "WARNING: incomplete coarse-grid interface removal"
         << std::endl;
   }
 }

@@ -46,11 +46,12 @@ using namespace femus;
 #include "../includeLS/GhostPenalty.hpp"
 #include "../includeLS/GhostPenaltyDGP.hpp"
 #include "../includeLS/GhostPenaltySparsityPattern.hpp"
-#include "../includeLS/EnrichedReinit.hpp"
+
 
 bool printdb = false;
 
 #include "../includeLS/Utils.hpp"
+#include "../includeLS/EnrichedReinit.hpp"
 
 std::vector<std::vector<std::vector < std::vector < std::pair < unsigned, double> > > > > PMatrix(6); //projection matrix between elements;
 
@@ -927,7 +928,8 @@ int main(int argc, char **argv) {
         // }
 
         if(t % nReinit == 0) {
-          enriched_reinit::Reinitialize(*mlsol0, psiName, m, X0, bbox, reinitOptions, axisymmetric != 0, axisCoordinate);
+          enriched_reinit::Reinitialize(*mlsol0,psiName,m,X0,bbox,reinitOptions,axisymmetric != 0,axisCoordinate);
+          markers.GetCutElementPoints(*mlsol0, X0, X0Iel, inflow_markers);
         }
 
         // if (t == 1)
@@ -969,12 +971,17 @@ int main(int argc, char **argv) {
         ProjectSolution(*mlsol0, *mlsol1, bbox, x_min, x_max, vName, levelC, levelC);
         ProjectSolution(*mlsol0, *mlsol1, bbox, x_min, x_max, pName, levelC, levelC);
 
+        for(unsigned d = 0; d < dim; ++d) {
+          mlsol1->GenerateBdc(vName[d].c_str());
+        }
+
         // UpdateColorFunction(*mlsol1, psiName, cName);
         // if(levelC < levelF) RestrictPWDCField(*mlsol1, cName, levelC, levelF);
 
         UpdateColorFunction(*mlsol1, psiName, cName);
         const double hF = GetMaxElementH(mlmsh1->GetLevel(levelF), levelF);
         RemoveUnsupportedInterfaces(*mlsol1,psiName,cName,levelC,levelF,hC,hF > 0. ? hF : hC);
+        CheckCutCellRefinementBand(*mlsol1, cName, levelF);
 
         for(unsigned i = 0; i < cfw.size(); i++) cfw[i]->ClearMap();
         if(cutFemIntegration == CutFemIntegration::Quadratic) {

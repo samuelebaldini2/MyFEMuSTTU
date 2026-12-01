@@ -22,7 +22,7 @@
 #include "Reinit.hpp"
 
 // Enriched reinitialization: only the finest-level Psi layout is used.
-namespace ex46_reinit {
+namespace enriched_reinit {
 
 using namespace femus;
 

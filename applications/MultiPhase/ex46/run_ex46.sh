@@ -36,15 +36,6 @@ LEVEL_OFFSET=2
 # ------------------------------------------------------------
 
 REINIT_METHOD="enriched-projection"
-# geometric | enriched-nodal | enriched-projection
-
-REINIT_ALPHA=1
-REINIT_BETA=1
-REINIT_GAMMA=1e6
-
-REINIT_MOMENT_ORDER=8
-REINIT_VOLUME_DEGREE=10
-REINIT_QUAD_TOL=1e-10
 
 # ------------------------------------------------------------
 # Time discretization

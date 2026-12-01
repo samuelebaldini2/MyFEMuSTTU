@@ -1543,39 +1543,61 @@ bool ReclassifyUnsupportedPressureCells(
 
     // Identify DOFs requiring positive or negative Psi.
 
-    auto positive = MakePsiVector();
-    auto negative = MakePsiVector();
 
-    unsigned localFineCells = 0;
+// Identify target and protected DOFs.
 
-    for(unsigned iel = mshF._elementOffset[iproc];
-        iel < mshF._elementOffset[iproc + 1]; ++iel) {
+auto positive = MakePsiVector();
+auto negative = MakePsiVector();
+auto protectedDofs = MakePsiVector();
 
-      const double sign = (*activeFlag)(iel);
+auto* solCF =
+    mlSol.GetSolutionLevel(levelF)->_Sol[cIndex];
 
-      if(std::fabs(sign) < 0.5) continue;
+unsigned localFineCells = 0;
 
-      ++localFineCells;
+for(unsigned iel = mshF._elementOffset[iproc];
+    iel < mshF._elementOffset[iproc + 1]; ++iel) {
 
-      const unsigned nDof =
-          mshF.GetElementDofNumber(iel, psiType);
+  const double sign = (*activeFlag)(iel);
 
-      for(unsigned i = 0; i < nDof; ++i) {
+  const bool targeted =
+      std::fabs(sign) > 0.5;
 
-        const unsigned dof =
-            mshF.GetSolutionDof(i, iel, psiType);
+  const bool protectedCell =
+      !targeted &&
+      std::fabs((*solCF)(iel) - 0.5) < 0.1;
 
-        if(sign > 0.) {
-          positive->add(dof, 1.);
-        }
-        else {
-          negative->add(dof, 1.);
-        }
-      }
+  if(!targeted && !protectedCell)
+    continue;
+
+  if(targeted) ++localFineCells;
+
+  const unsigned nDof =
+      mshF.GetElementDofNumber(iel, psiType);
+
+  for(unsigned i = 0; i < nDof; ++i) {
+
+    const unsigned dof =
+        mshF.GetSolutionDof(i, iel, psiType);
+
+    if(protectedCell) {
+
+      protectedDofs->add(dof, 1.);
     }
+    else if(sign > 0.) {
 
-    positive->close();
-    negative->close();
+      positive->add(dof, 1.);
+    }
+    else {
+
+      negative->add(dof, 1.);
+    }
+  }
+}
+
+positive->close();
+negative->close();
+protectedDofs->close();
 
     unsigned globalFineCells = 0;
 
@@ -1632,44 +1654,50 @@ bool ReclassifyUnsupportedPressureCells(
 
     auto delta = MakePsiVector();
 
-    const double epsPsi = 1.e-3 * psiFill;
+const double epsPsi = 1.e-3 * psiFill;
 
-    for(unsigned i = first; i < last; ++i) {
+for(unsigned i = first; i < last; ++i) {
 
-      const double oldValue = (*originalPsi)(i);
+  // Never directly modify a DOF belonging
+  // to an unmarked cut element.
 
-      double newValue = oldValue;
+  if((*protectedDofs)(i) > 0.5)
+    continue;
 
-      if((*positive)(i) > 0.5) {
+  const double oldValue = (*originalPsi)(i);
 
-        if(constantFill) {
+  double newValue = oldValue;
 
-          newValue = psiFill;
-        }
-        else if(oldValue <= 0.) {
+  if((*positive)(i) > 0.5) {
 
-          newValue = epsPsi;
-        }
-      }
-      else if((*negative)(i) > 0.5) {
+    if(constantFill) {
 
-        if(constantFill) {
-
-          newValue = -psiFill;
-        }
-        else if(oldValue >= 0.) {
-
-          newValue = -epsPsi;
-        }
-      }
-
-      if(newValue != oldValue) {
-
-        delta->set(i, newValue - oldValue);
-      }
+      newValue = psiFill;
     }
+    else if(oldValue <= 0.) {
 
-    delta->close();
+      newValue = epsPsi;
+    }
+  }
+  else if((*negative)(i) > 0.5) {
+
+    if(constantFill) {
+
+      newValue = -psiFill;
+    }
+    else if(oldValue >= 0.) {
+
+      newValue = -epsPsi;
+    }
+  }
+
+  if(newValue != oldValue) {
+
+    delta->set(i, newValue - oldValue);
+  }
+}
+
+delta->close();
 
     // Account for AMR hanging nodes.
 

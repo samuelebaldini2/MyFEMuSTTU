@@ -13,6 +13,13 @@
 #include "PolynomialBases.hpp"
 #include "../includeLS/TangentialSurfaceFactors.hpp"
 #include <memory>
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#include <petscksp.h>
 
 #include "petsc.h"
 #include "petscmat.h"
@@ -39,6 +46,7 @@ using namespace femus;
 #include "../includeLS/GhostPenalty.hpp"
 #include "../includeLS/GhostPenaltyDGP.hpp"
 #include "../includeLS/GhostPenaltySparsityPattern.hpp"
+#include "../includeLS/EnrichedReinit.hpp"
 
 bool printdb = false;
 
@@ -101,7 +109,6 @@ struct TaylorHood {
 
 void AssembleMultiphase(MultiLevelProblem& ml_prob);
 void AssemblePsi(MultiLevelProblem& ml_prob);
-// double TimeStepMultiphase(const double time);
 
 void SurfaceReferenceGradients(const elem_type* element, const std::vector<double>& point, std::vector<double>& gradient) {
   const unsigned dimension = point.size();
@@ -137,9 +144,11 @@ int main(int argc, char **argv) {
   //   ProfilerStart("profiling.prof");
 
   SimulationArgs args;
+  enriched_reinit::ReinitOptions reinitOptions;
 
   try {
     for(int i = 1; i < argc; ++i) {
+      if(enriched_reinit::ParseReinitOption(argc, argv, i, reinitOptions)) continue;
       const std::string option = argv[i];
       if(option == "--surface-moment-order") {
         if(i+1 >= argc) throw std::invalid_argument("Missing --surface-moment-order value.");
@@ -168,6 +177,7 @@ int main(int argc, char **argv) {
           << e.what()
           << '\n';
     }
+    
 
     return 1;
   }
@@ -908,12 +918,16 @@ int main(int argc, char **argv) {
 
         markers.GetCutElementPoints(*mlsol0, X0, X0Iel, inflow_markers);
 
-        if (t % nReinit == 0) {
-          Reinit reinit(psiName, *mlsol0, m);
+        // if (t % nReinit == 0) {
+        //   Reinit reinit(psiName, *mlsol0, m);
 
-          reinit.farFieldReinit(X0);
-          reinit.interfaceFieldReinit(bbox);
-          reinit.updateSolution();
+        //   reinit.farFieldReinit(X0);
+        //   reinit.interfaceFieldReinit(bbox);
+        //   reinit.updateSolution();
+        // }
+
+        if(t % nReinit == 0) {
+          enriched_reinit::Reinitialize(*mlsol0, psiName, m, X0, bbox, reinitOptions, axisymmetric != 0, axisCoordinate);
         }
 
         // if (t == 1)
@@ -955,8 +969,12 @@ int main(int argc, char **argv) {
         ProjectSolution(*mlsol0, *mlsol1, bbox, x_min, x_max, vName, levelC, levelC);
         ProjectSolution(*mlsol0, *mlsol1, bbox, x_min, x_max, pName, levelC, levelC);
 
+        // UpdateColorFunction(*mlsol1, psiName, cName);
+        // if(levelC < levelF) RestrictPWDCField(*mlsol1, cName, levelC, levelF);
+
         UpdateColorFunction(*mlsol1, psiName, cName);
-        if(levelC < levelF) RestrictPWDCField(*mlsol1, cName, levelC, levelF);
+        const double hF = GetMaxElementH(mlmsh1->GetLevel(levelF), levelF);
+        RemoveUnsupportedInterfaces(*mlsol1,psiName,cName,levelC,levelF,hC,hF > 0. ? hF : hC);
 
         for(unsigned i = 0; i < cfw.size(); i++) cfw[i]->ClearMap();
         if(cutFemIntegration == CutFemIntegration::Quadratic) {
@@ -2783,3 +2801,5 @@ void AssemblePsi(MultiLevelProblem& ml_prob3) {
   RES->close();
   KK->close();
 }
+
+

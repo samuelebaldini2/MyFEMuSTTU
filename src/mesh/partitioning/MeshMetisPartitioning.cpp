@@ -63,12 +63,13 @@ namespace femus {
         for (unsigned iel = 0; iel < nelem; iel++) {
             unsigned level = _mesh.el->GetElementLevel(iel);
 
-            if (level <= levelC) {
+            if (level < levelF) {
                 weight[iel] = 1;
             }
             else {
-                double exponent = static_cast<double>(level - levelC) / static_cast<double>(levelF - levelC);
-                weight[iel] = static_cast<int>(std::round(std::pow(1000.0, exponent)));
+                // double exponent = 1;//static_cast<double>(level - levelC) / static_cast<double>(levelF - levelC);
+                // weight[iel] = static_cast<int>(std::round(std::pow(1000.0, exponent)));
+                weight[iel] = 1000;
             }
         }
     }

@@ -10,16 +10,16 @@ set -euo pipefail
 # ------------------------------------------------------------
 
 NPROC=8
-NPRINT=1000
-NREINIT=1
+NPRINT=100
+NREINIT=100
 
 # ------------------------------------------------------------
 # Problem
 # ------------------------------------------------------------
 
 DIM=2
-SIMULATION="rb1"
-SYMMETRIC=0
+SIMULATION="rb2"
+SYMMETRIC=1
 AXISYMMETRIC=0
 
 # ------------------------------------------------------------
@@ -27,23 +27,38 @@ AXISYMMETRIC=0
 # ------------------------------------------------------------
 
 UNIFORM_LEVELS=(2)
-ADAPTIVE_LEVELS=(4)
+ADAPTIVE_LEVELS=(4 5 6 7)
 LEVEL_OFFSET_PSI=0
 LEVEL_OFFSET=2
+
+# ------------------------------------------------------------
+# Level-set reinitialization
+# ------------------------------------------------------------
+
+REINIT_METHOD="enriched-projection"
+# geometric | enriched-nodal | enriched-projection
+
+REINIT_ALPHA=1
+REINIT_BETA=1
+REINIT_GAMMA=1e6
+
+REINIT_MOMENT_ORDER=8
+REINIT_VOLUME_DEGREE=10
+REINIT_QUAD_TOL=1e-10
 
 # ------------------------------------------------------------
 # Time discretization
 # ------------------------------------------------------------
 
-NSTEPS=(1000)
+NSTEPS=(3000)
 
 # ------------------------------------------------------------
 # Cutfem integration
 # ------------------------------------------------------------
 
 CUTFEM_INTEGRATION="quadratic"     # linear | quadratic
-SURFACE_MOMENT_ORDER=10
-SURFACE_WEIGHTS="${SURFACE_WEIGHTS:-1}" # 1: legacy scalar weight; 3: component RHS weights
+SURFACE_MOMENT_ORDER=5
+SURFACE_WEIGHTS="${SURFACE_WEIGHTS:-3}" # 1: legacy scalar weight; 3: component RHS weights
 
 # ------------------------------------------------------------
 # Velocity multigrid
@@ -315,6 +330,7 @@ for uniform_levels in "${UNIFORM_LEVELS[@]}"; do
       echo "Simulation         : ${SIMULATION}"
       echo "Velocity MG        : ${MULTIGRID_TYPE}"
       echo "Options file       : ${OPTIONS_FILE}"
+      echo "Reinit method      : ${REINIT_METHOD}"
       echo "============================================================"
       echo
 
@@ -335,7 +351,8 @@ for uniform_levels in "${UNIFORM_LEVELS[@]}"; do
         --symmetric "${SYMMETRIC}" \
         --axisymmetric "${AXISYMMETRIC}" \
         --nprint "${NPRINT}" \
-        --nreinit "${NREINIT}"  
+        --nreinit "${NREINIT}" \
+        --reinit-method "${REINIT_METHOD}" 
 
       echo
 

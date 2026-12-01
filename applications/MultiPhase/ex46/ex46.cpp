@@ -958,6 +958,11 @@ int main(int argc, char **argv) {
         UpdateColorFunction(*mlsol1, psiName, cName);
         if(levelC < levelF) RestrictPWDCField(*mlsol1, cName, levelC, levelF);
 
+        // Remove pressure-unsupported interfaces from the transported level set.
+        // A rejected geometric update leaves Psi and C unchanged; the existing
+        // pressure-only safeguard remains active during the next NS assembly.
+        RemoveUnsupportedLevelSetInterfaces(*mlsol1, psiName, cName, levelC, levelF, hC);
+
         for(unsigned i = 0; i < cfw.size(); i++) cfw[i]->ClearMap();
         if(cutFemIntegration == CutFemIntegration::Quadratic) {
           for(auto* rule : cfwLS) {

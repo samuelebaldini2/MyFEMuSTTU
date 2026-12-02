@@ -335,19 +335,19 @@ bool ReclassifyUnsupportedPressureCells(MultiLevelSolution& mlSol, const std::st
       }
 
       try {
-        const int oldPhase = CutFemLevelSetData(geom, oldPsi, 12).GetPhase();
-
-        const int newPhase = CutFemLevelSetData(geom, newPsi, 12).GetPhase();
+        const int oldPhase = ClassifyTwoPhaseCell(geom,oldPsi);
+        const int newPhase = ClassifyTwoPhaseCell(geom,newPsi);
+        const int preciseNewPhase = std::fabs(target) > 0.5 ? CutFemLevelSetData(geom,newPsi,12).GetPrecisePhase() : newPhase;
 
         std::string reason;
 
         if(target > 0.5) {
-          if(newPhase != 1) {
+          if(preciseNewPhase != 1 || newPhase != 1) {
             reason = "target element not fully positive";
           }
         }
         else if(target < -0.5) {
-          if(newPhase != -1) {
+          if(preciseNewPhase != -1 || newPhase != -1) {
             reason = "target element not fully negative";
           }
         }
@@ -359,6 +359,9 @@ bool ReclassifyUnsupportedPressureCells(MultiLevelSolution& mlSol, const std::st
           }
           else if(oldPhase != newPhase) {
             reason = "unmarked element changed phase";
+          }
+          else if(modified && oldPhase != 0 && CutFemLevelSetData(geom,oldPsi,12).GetPrecisePhase() == oldPhase && CutFemLevelSetData(geom,newPsi,12).GetPrecisePhase() != oldPhase) {
+            reason = "unmarked bulk element lost precise phase certification";
           }
         }
 

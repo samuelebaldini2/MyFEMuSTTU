@@ -146,11 +146,18 @@ int main(int argc, char **argv) {
 
   SimulationArgs args;
   enriched_reinit::ReinitOptions reinitOptions;
+  TwoPhaseCutDetection() = CutFemLevelSetData::Detection::Boundary;
 
   try {
     for(int i = 1; i < argc; ++i) {
       if(enriched_reinit::ParseReinitOption(argc, argv, i, reinitOptions)) continue;
       const std::string option = argv[i];
+      if(option == "--cut-detection") {
+        if(i+1 >= argc) throw std::invalid_argument("Missing --cut-detection value.");
+        TwoPhaseCutDetection() = CutFemLevelSetData::ParseDetection(argv[++i]);
+        continue;
+      }
+      if(option == "--help" || option == "-h") std::cout << "  --cut-detection boundary|precise (default boundary, all levels)\n";
       if(option == "--surface-moment-order") {
         if(i+1 >= argc) throw std::invalid_argument("Missing --surface-moment-order value.");
         const std::string value = argv[++i];
@@ -975,13 +982,13 @@ int main(int argc, char **argv) {
           mlsol1->GenerateBdc(vName[d].c_str());
         }
 
-        // UpdateColorFunction(*mlsol1, psiName, cName);
-        // if(levelC < levelF) RestrictPWDCField(*mlsol1, cName, levelC, levelF);
-
         UpdateColorFunction(*mlsol1, psiName, cName);
-        const double hF = GetMaxElementH(mlmsh1->GetLevel(levelF), levelF);
-        RemoveUnsupportedInterfaces(*mlsol1,psiName,cName,levelC,levelF,hC,hF > 0. ? hF : hC);
-        CheckCutCellRefinementBand(*mlsol1, cName, levelF);
+        if(levelC < levelF) RestrictPWDCField(*mlsol1, cName, levelC, levelF);
+
+        // UpdateColorFunction(*mlsol1, psiName, cName);
+        // const double hF = GetMaxElementH(mlmsh1->GetLevel(levelF), levelF);
+        // RemoveUnsupportedInterfaces(*mlsol1,psiName,cName,levelC,levelF,hC,hF > 0. ? hF : hC);
+        // CheckCutCellRefinementBand(*mlsol1, cName, levelF);
 
         for(unsigned i = 0; i < cfw.size(); i++) cfw[i]->ClearMap();
         if(cutFemIntegration == CutFemIntegration::Quadratic) {
@@ -1579,7 +1586,7 @@ void AssembleMultiphase(MultiLevelProblem& ml_prob2) {
           else {
 
             const double tol = 1.e-8;
-            const CutFemLevelSetData levelSet(static_cast<GeomElType>(ielGeom),psi);
+            const CutFemLevelSetData levelSet(static_cast<GeomElType>(ielGeom),psi,TwoPhaseCutDetection() == CutFemLevelSetData::Detection::Boundary ? 12 : 1,TwoPhaseCutDetection());
 
             if(tangentialSurfaceWeights) {
 

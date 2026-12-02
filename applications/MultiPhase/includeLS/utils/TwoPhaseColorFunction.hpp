@@ -1,6 +1,7 @@
 #pragma once
 
 #include "TwoPhaseQuadrature.hpp"
+#include "TwoPhaseCutDetection.hpp"
 
 void RestrictPWDCField(MultiLevelSolution &mlSol, const std::string &CName, const unsigned level0, const unsigned level1) {
   MultiLevelMesh &mlMsh = *mlSol.GetMultilevelMesh();
@@ -164,7 +165,7 @@ void UpdateColorFunction(MultiLevelSolution & mlSol, const std::string & psiName
     const unsigned nDof = msh.GetElementDofNumber(iel, psiType);
     std::vector<double> nodalValues(nDof);
     for(unsigned i = 0; i < nDof; ++i) nodalValues[i] = (*psiVec)(msh.GetSolutionDof(i,iel,psiType));
-    const int phase = CutFemLevelSetData(static_cast<GeomElType>(msh.GetElementType(iel)),nodalValues,12).GetPhase();
+    const int phase = ClassifyTwoPhaseCell(static_cast<GeomElType>(msh.GetElementType(iel)),nodalValues);
     cVec->set(iel,phase == 0 ? 0.5 : (phase > 0 ? 1. : 0.));
   }
   cVec->close();

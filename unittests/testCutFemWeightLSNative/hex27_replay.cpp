@@ -110,6 +110,28 @@ bool MeasureCappedHex(CutFemWeight_LS<double,boost::multiprecision::cpp_bin_floa
 
 }
 
+void Check(bool condition, const std::string& description);
+
+void TestRecordedBoundaryDetection(const std::string& path) {
+  std::ifstream input(path);
+  std::vector<double> field;
+  std::vector<std::vector<double>> coordinates(3,std::vector<double>(27));
+  std::vector<std::array<long double,5>> moments(56);
+  std::array<unsigned,3> cuts = {};
+  for(unsigned element : recordedElements) {
+    field.resize(27);
+    ReadRecordedHex(input,element,field,coordinates,moments);
+    unsigned family = 0;
+    for(unsigned nodes : {27U,20U,8U}) {
+      field.resize(nodes);
+      const CutFemLevelSetData precise(HEX,field,12), boundary(HEX,field,12,CutFemLevelSetData::Detection::Boundary);
+      Check(boundary.GetPhase() == precise.GetPhase(),"recorded boundary phase for HEX"+std::to_string(nodes)+" element "+std::to_string(element));
+      cuts[family++] += boundary.IsCutCandidate();
+    }
+  }
+  Check(cuts == std::array<unsigned,3>{{49,49,42}},"recorded cut counts for HEX27, HEX20 and HEX8");
+}
+
 void TestHexElements(const std::string& path, unsigned nodes, const std::string& moments, bool benchmark, int budget) {
   const bool capped = budget >= 0;
   const std::array<const char*,5> names = {{"volume","tangential","nx","ny","nz"}};

@@ -75,17 +75,20 @@ class EndpointProjection {
     std::vector<long double> point(3);
     for(unsigned fixed = 0; fixed < 3; ++fixed) for(unsigned side = 0; side < 2; ++side) {
       point[fixed] = side;
-      field.Restrict(fixed,side,face,false);
-      const std::array<long double,2> bounds = face.GetBounds();
+      const unsigned boundary = 2*fixed+side;
+      if(field.BoundaryWasCleared(boundary)) continue;
+      const CutFemLevelSetData* trace = field.DetectedFace(boundary);
+      if(trace == nullptr) { field.Restrict(fixed,side,face,false); trace = &face; }
+      const std::array<long double,2> bounds = trace->GetBounds();
       if(bounds[0] > 0 || bounds[1] < 0) continue;
       for(unsigned root = 0; root < 3; ++root) if(root != fixed) {
         const unsigned other = 3-fixed-root;
-        ScoreFaceFiber(field,face,root,other,0.5L,point,alignment);
+        ScoreFaceFiber(field,*trace,root,other,0.5L,point,alignment);
         for(unsigned k = 1; k < rule.size; ++k) {
-          ScoreFaceFiber(field,face,root,other,(1-rule.nodes[k])/2,point,alignment);
-          ScoreFaceFiber(field,face,root,other,(1+rule.nodes[k])/2,point,alignment);
+          ScoreFaceFiber(field,*trace,root,other,(1-rule.nodes[k])/2,point,alignment);
+          ScoreFaceFiber(field,*trace,root,other,(1+rule.nodes[k])/2,point,alignment);
         }
-        if(fixed < other) for(unsigned edge = 0; edge < 2; ++edge) ScoreFaceFiber(field,face,root,other,edge,point,alignment);
+        if(fixed < other) for(unsigned edge = 0; edge < 2; ++edge) ScoreFaceFiber(field,*trace,root,other,edge,point,alignment);
       }
     }
     return alignment[0] < 0 ? 3U : static_cast<unsigned>(std::min_element(alignment.begin(),alignment.end())-alignment.begin());
@@ -223,18 +226,24 @@ public:
     return false;
   }
 
-  static void AddConstraint(const std::vector<std::vector<long double>>& constraint, bool triangle, std::vector<long double>& events, bool regularGraphBoundary = false, long double middleLower = 0, long double outerLower = 0, const std::vector<long double>* projectedRoots = nullptr, bool repeated = false) {
+  static void AddConstraint(const std::vector<std::vector<long double>>& constraint, bool triangle, std::vector<long double>& events, bool regularGraphBoundary = false, long double middleLower = 0, long double outerLower = 0, const std::vector<long double>* projectedRoots = nullptr, bool repeated = false, const std::vector<long double>* faceDiscriminant = nullptr, const CutFemLevelSetData* parent = nullptr, unsigned boundary = 0, unsigned middle = 0, unsigned outer = 0) {
     std::vector<std::vector<long double>> polynomial = constraint;
     Hex27TrimBivariate(polynomial);
     std::vector<long double> candidates;
-    for(unsigned i = 0; i < polynomial.size(); ++i) AddRoots(polynomial[i],outerLower,candidates);
-    AddRoots(BoundaryValue(polynomial,false,triangle,middleLower),outerLower,candidates);
-    AddRoots(BoundaryValue(polynomial,true,triangle,middleLower),outerLower,candidates);
+    // The constant coefficient is already the lower edge polynomial when middleLower is zero.
+    for(unsigned i = middleLower == 0 ? 1 : 0; i < polynomial.size(); ++i) AddRoots(polynomial[i],outerLower,candidates);
+    for(unsigned top = 0; top < 2; ++top) {
+      const unsigned local = middle < outer ? 0U : 1U;
+      const unsigned edge = triangle ? (top ? 0U : local+1) : 2*local+top;
+      if(parent && parent->AppendDetectedFaceEdgeRoots(boundary,edge,outer,outerLower,1,candidates)) continue;
+      if(top == 0 && middleLower == 0) AddRoots(polynomial[0],outerLower,candidates);
+      else AddRoots(BoundaryValue(polynomial,top != 0,triangle,middleLower),outerLower,candidates);
+    }
     if(polynomial.size() > 1) {
       if(projectedRoots != nullptr) candidates.insert(candidates.end(),projectedRoots->begin(),projectedRoots->end());
       else {
         // The quadratic leading coefficient is already among the candidates, so isolate the double roots from the discriminant directly.
-        const std::vector<long double> critical = polynomial.size() == 3 ? PolynomialSum(PolynomialProduct(polynomial[1],polynomial[1]),PolynomialProduct(polynomial[0],polynomial[2]),-4) : Hex27Resultant(polynomial,Derivative(polynomial));
+        const std::vector<long double> critical = faceDiscriminant != nullptr && polynomial.size() == 3 ? *faceDiscriminant : polynomial.size() == 3 ? PolynomialSum(PolynomialProduct(polynomial[1],polynomial[1]),PolynomialProduct(polynomial[0],polynomial[2]),-4) : Hex27Resultant(polynomial,Derivative(polynomial));
         repeated = PolynomialNorm(critical) == 0;
         AddRoots(critical,outerLower,candidates);
       }
@@ -460,8 +469,22 @@ public:
     for(unsigned inner = 0; inner < 3; ++inner) if(inner != outer && (certifiedInner == 3 || inner == certifiedInner)) {
       const std::vector<std::vector<std::vector<long double>>> field = PreparedField(coefficient,outer,inner,prepared);
       for(unsigned side = 0; side < 2; ++side) {
-        const std::vector<std::vector<long double>> face = Face(field,side != 0,triangle || wedge,middleBoundary,outerBoundary,innerLower);
-        AddConstraint(face,projectedTriangle,events,graphOnly,middleLower,outerLower);
+        const bool simplexSide = triangle || (wedge && inner < 2);
+        const unsigned boundary = simplexSide ? (side ? 0U : inner+1) : (wedge ? 3U+side : 2*inner+side);
+        if(prepared && prepared->BoundaryWasCleared(boundary)) continue;
+        const CutFemLevelSetData* cached = prepared && prepared->HasDetectionTraces() && (!simplexSide || !side || inner == 0) ? prepared : nullptr;
+        const CutFemLevelSetData* trace = cached ? cached->DetectedFace(boundary) : nullptr;
+        std::vector<std::vector<long double>> face;
+        const std::vector<long double>* faceDiscriminant = nullptr;
+        if(trace) {
+          const CutFemLevelSetData::FiberProjection& projected = trace->GetFiberProjection(middle < outer ? 0U : 1U);
+          face.assign(projected.coefficients.begin(),projected.coefficients.end());
+          const long double scale = trace->GetNormalizationScale()/prepared->GetNormalizationScale();
+          for(std::vector<long double>& row : face) for(long double& value : row) value *= scale;
+          faceDiscriminant = &projected.discriminant;
+        }
+        else face = Face(field,side != 0,triangle || wedge,middleBoundary,outerBoundary,innerLower);
+        AddConstraint(face,projectedTriangle,events,graphOnly,middleLower,outerLower,nullptr,false,faceDiscriminant,cached,boundary,middle,outer);
         constraints.push_back(face);
         normalDerivatives.push_back(FaceNormalDerivative(field,side != 0,triangle || wedge,middleBoundary,outerBoundary,innerLower));
         foldFields.push_back({});

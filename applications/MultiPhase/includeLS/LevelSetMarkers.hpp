@@ -2,6 +2,8 @@
 
 #include "MultiLevelSolution.hpp"
 #include "MyMatrix.hpp"
+#include "utils/TwoPhaseCutDetection.hpp"
+#include <iostream>
 
 // #include <gperftools/profiler.h>
 #include <stdexcept>
@@ -109,17 +111,16 @@ class LevelSetMarkers   {
       for (unsigned iel = offset; iel < offsetp1; ++iel) {
 
         const unsigned nDof = msh.GetElementDofNumber(iel, solType);
+        const auto geom = static_cast<GeomElType>(msh.GetElementType(iel));
+        std::vector<double> nodes(nDof);
+        for(unsigned i = 0; i < nDof; ++i) nodes[i] = (*solVec)(msh.GetSolutionDof(i,iel,solType));
+        const bool boundary = TwoPhaseCutDetection() == CutFemLevelSetData::Detection::Boundary;
+        const int sign0 = (nodes[0] > 0.) - (nodes[0] < 0.);
+        bool cut = false;
+        if(boundary) cut = ClassifyTwoPhaseCell(geom,nodes) == 0;
+        else for(unsigned i = 1; i < nDof; ++i) cut = cut || ((nodes[i] > 0.) - (nodes[i] < 0.) != sign0);
 
-        const unsigned solDof0 = msh.GetSolutionDof(0, iel, solType);
-        const double val0 = (*solVec)(solDof0);
-        const int sign0 = (val0 > 0.) - (val0 < 0.);
-
-        for (unsigned i = 1; i < nDof; ++i) {
-          const unsigned solDofi = msh.GetSolutionDof(i, iel, solType);
-          const double vali = (*solVec)(solDofi);
-          const int signi = (vali > 0.) - (vali < 0.);
-
-          if (signi != sign0) {
+        if(cut) {
 
             // >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
             // fill dof values and coordinates
@@ -161,8 +162,18 @@ class LevelSetMarkers   {
 
             // >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
             // compute markers
-            const auto element_markers =
-              computeElementMarkers(element_roots, x, phi, topo);
+            std::vector<std::vector<double>> element_markers(dim);
+            if(!boundary || !element_roots[0].empty()) element_markers = computeElementMarkers(element_roots,x,phi,topo);
+            if(boundary) {
+              if(element_markers[0].empty()) element_markers = element_roots;
+              try { AppendTwoPhaseFaceMarkers(geom,nodes,x,element_markers); }
+              catch(const std::exception& error) { std::cerr << "Face marker failure: rank = " << iproc << ", element = " << iel << ", reason = " << error.what() << std::endl; MPI_Abort(MPI_COMM_WORLD,1); }
+              element_markers = deduplicatePoints(element_markers,nullptr,1.e-12);
+              if(element_markers[0].empty()) {
+                std::cerr << "Boundary-cut cell without interface markers: rank = " << iproc << ", element = " << iel << std::endl;
+                MPI_Abort(MPI_COMM_WORLD,1);
+              }
+            }
 
             for (unsigned j = 0; j < element_markers[0].size(); ++j) {
               for (unsigned k = 0; k < dim; ++k) {
@@ -171,8 +182,6 @@ class LevelSetMarkers   {
               Yiel.push_back(iel);
             }
             // <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
-            break;
-          }
         }
       }
 
@@ -207,6 +216,19 @@ class LevelSetMarkers   {
         edge_values[idof] = phi[edge_id[idof]];
       }
       // <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+
+      if(TwoPhaseCutDetection() == CutFemLevelSetData::Detection::Boundary) {
+        const CutFemLevelSetData line(LINE,{edge_values[0],edge_values[2],edge_values[1]},0);
+        const auto& analysis = line.GetLineAnalysis();
+        std::vector<long double> roots;
+        if(analysis.identicallyZero) roots = {0.L,0.5L,1.L};
+        else for(unsigned i = 0; i < analysis.rootCount; ++i) roots.push_back(analysis.roots[i].coordinate);
+        for(const long double t : roots) {
+          const long double a = (1-t)*(1-2*t), b = 4*t*(1-t), c = t*(2*t-1);
+          for(int d = 0; d < dim; ++d) edge_roots[d].push_back(static_cast<double>(a*edge_coords[d][0]+b*edge_coords[d][1]+c*edge_coords[d][2]));
+        }
+        return edge_roots;
+      }
 
       // >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
       // compute edge intersections

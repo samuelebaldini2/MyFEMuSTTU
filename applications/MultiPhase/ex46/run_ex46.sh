@@ -35,7 +35,7 @@ LEVEL_OFFSET=2
 # Level-set reinitialization
 # ------------------------------------------------------------
 
-REINIT_METHOD="enriched-projection"
+REINIT_METHOD="enriched-nodal"
 
 # ------------------------------------------------------------
 # Time discretization

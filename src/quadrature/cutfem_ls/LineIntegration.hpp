@@ -666,11 +666,20 @@ public:
   static void CollectEvents(const std::vector<std::vector<long double>>& coefficient, const LineIntegrationStrip& strip, std::vector<long double>& events, std::vector<long double>* tangencies = nullptr, bool certifiedGraph = false, const PreparedPlane* prepared = nullptr, unsigned preparedOrder = 1) {
     events = {strip.left,strip.right};
     if(certifiedGraph && strip.lowerConstant == 0 && strip.lowerSlope == 0 && strip.upperConstant == 1 && strip.upperSlope == 0 && prepared != nullptr && prepared->data->HasCompleteLowerGraph(PreparedPlane::InnerAxis(preparedOrder))) return;
-    std::vector<long double> lower = prepared == nullptr ? BoundaryPolynomial(coefficient,strip.lowerConstant,strip.lowerSlope) : prepared->BoundaryPolynomial(preparedOrder,strip.lowerConstant,strip.lowerSlope);
-    std::vector<long double> upper = prepared == nullptr ? BoundaryPolynomial(coefficient,strip.upperConstant,strip.upperSlope) : prepared->BoundaryPolynomial(preparedOrder,strip.upperConstant,strip.upperSlope);
     std::vector<long double> boundaryEvents[2];
-    LineSliceUtilities::PolynomialRoots(lower,strip.left,strip.right,boundaryEvents[0]);
-    LineSliceUtilities::PolynomialRoots(upper,strip.left,strip.right,boundaryEvents[1]);
+    for(unsigned side = 0; side < 2; ++side) {
+      const long double constant = side ? strip.upperConstant : strip.lowerConstant, slope = side ? strip.upperSlope : strip.lowerSlope;
+      if(prepared && prepared->data->HasDetectionTraces()) {
+        const bool triangle = prepared->data->GetGeometry() == TRI;
+        const unsigned inner = PreparedPlane::InnerAxis(preparedOrder);
+        if((constant == 0 && slope == 0) || (constant == 1 && slope == (triangle ? -1 : 0))) {
+          const unsigned boundary = triangle ? (constant == 1 ? 0U : inner+1) : 2*inner+static_cast<unsigned>(constant);
+          if(prepared->data->AppendDetectedEdgeRoots(boundary,1-inner,strip.left,strip.right,boundaryEvents[side])) continue;
+        }
+      }
+      const std::vector<long double> polynomial = prepared ? prepared->BoundaryPolynomial(preparedOrder,constant,slope) : BoundaryPolynomial(coefficient,constant,slope);
+      LineSliceUtilities::PolynomialRoots(polynomial,strip.left,strip.right,boundaryEvents[side]);
+    }
     std::vector<long double> a(3,0.0L);
     std::vector<long double> b(3,0.0L);
     std::vector<long double> c(3,0.0L);

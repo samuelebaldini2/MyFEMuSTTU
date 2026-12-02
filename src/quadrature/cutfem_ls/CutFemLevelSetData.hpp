@@ -16,6 +16,11 @@
 
 class CutFemLevelSetData {
   public:
+    enum class Detection { Precise, Boundary };
+
+    static Detection DetectionAtLevel(unsigned level, Detection coarse = Detection::Boundary) { return level == 0 ? coarse : Detection::Precise; }
+    static Detection ParseDetection(const std::string& name) { if(name == "boundary") return Detection::Boundary; if(name == "precise") return Detection::Precise; throw std::invalid_argument("Cut detection must be boundary or precise."); }
+
     struct LineRoot {
       long double coordinate = 0;
       long double derivative = 0;
@@ -65,19 +70,20 @@ class CutFemLevelSetData {
     }
 
     // FEMuS nodal ordering is preserved; all polynomial coordinates are unit coordinates.
-    CutFemLevelSetData(GeomElType geometry, const std::vector<double>& nodalValues, unsigned maximumDepth = 1) {
-      Reset(geometry, nodalValues, maximumDepth);
+    CutFemLevelSetData(GeomElType geometry, const std::vector<double>& nodalValues, unsigned maximumDepth = 1, Detection detection = Detection::Precise) {
+      Reset(geometry, nodalValues, maximumDepth, detection);
     }
 
     // An empty instance is reusable output storage for Restrict().
     CutFemLevelSetData() = default;
 
-    void Reset(GeomElType geometry, const std::vector<double>& nodalValues, unsigned maximumDepth = 1) {
+    void Reset(GeomElType geometry, const std::vector<double>& nodalValues, unsigned maximumDepth = 1, Detection detection = Detection::Precise) {
       ValidateGeometry(geometry);
       ValidateDepth(maximumDepth);
       const FEOrder family = NodalFamily(geometry,nodalValues.size());
-      for(double value : nodalValues) if(!std::isfinite(value)) throw std::invalid_argument("Level-set nodal values must be finite.");
+      ValidateNodalValues(nodalValues);
       if(_initialized && _root && geometry == _geometry && nodalValues == _nodalValues) {
+        _detection = detection;
         SetMaximumDepth(maximumDepth);
         return;
       }
@@ -87,6 +93,7 @@ class CutFemLevelSetData {
       replacement._rootDimension = replacement._dimension;
       replacement._parentDimension = replacement._dimension;
       replacement._maximumDepth = maximumDepth;
+      replacement._detection = detection;
       replacement._nodalValues = nodalValues;
       replacement._initialized = true;
       replacement._root = true;
@@ -105,7 +112,7 @@ class CutFemLevelSetData {
         replacement._rootMap[axis][axis] = 1;
       }
       replacement.SetBernsteinOrders();
-      replacement.Classify();
+      replacement.GetPhase();
       for(unsigned i = 0; i < _workCounts.size(); ++i) replacement._workCounts[i] += _workCounts[i];
       *this = std::move(replacement);
     }
@@ -144,10 +151,8 @@ class CutFemLevelSetData {
     void SetMaximumDepth(unsigned maximumDepth) {
       RequireInitialized();
       ValidateDepth(maximumDepth);
-      if(maximumDepth == _maximumDepth && _classified) return;
-      _maximumDepth = maximumDepth;
-      _classified = false;
-      Classify();
+      if(maximumDepth != _maximumDepth) { _maximumDepth = maximumDepth; _classified = false; }
+      GetPhase();
     }
 
     void SetContext(unsigned meshLevel, std::uint64_t elementId, std::uint64_t nodalVersion) {
@@ -192,6 +197,10 @@ class CutFemLevelSetData {
       return _revision;
     }
     int GetPhase() const {
+      if(_detection == Detection::Boundary) { if(_boundaryPhase == 2) _boundaryPhase = ClassifyBoundary(); return _boundaryPhase; }
+      return GetPrecisePhase();
+    }
+    int GetPrecisePhase() const {
       Classify();
       return _phase;
     }
@@ -203,6 +212,7 @@ class CutFemLevelSetData {
       return _degenerate;
     }
     std::string GetClassification() const {
+      if(_detection == Detection::Boundary) { const int phase = GetPhase(); return phase > 0 ? "boundary-positive" : (phase < 0 ? "boundary-negative" : "boundary-cut"); }
       Classify();
       return _classification;
     }
@@ -411,6 +421,27 @@ class CutFemLevelSetData {
     bool DependsOn(unsigned axis) const;
     int GetReflectionParity(unsigned axis) const;
     unsigned GetBoundaryCount() const;
+    // A decided nodal boundary needs no polynomial or prepared data object.
+    static bool TryBoundaryNodalPhase(GeomElType geometry, const std::vector<double>& nodes, int& phase) {
+      const FEOrder family = NodalFamily(geometry,nodes.size());
+      ValidateNodalValues(nodes);
+      phase = BoundaryNodalPhase(geometry,family,nodes);
+      return phase != 2;
+    }
+
+    bool HasClosedPlanarIntersection() const {
+      RequireInitialized();
+      if(!_root || _dimension != 2 || _detection != Detection::Boundary) throw std::logic_error("Closed planar intersection requires boundary-mode planar nodal data.");
+      const int phase = GetPhase();
+      return phase != 0 && GetPrecisePhase() == 0 && FaceHasZero(*this,phase);
+    }
+
+    const CutFemLevelSetData& GetIntegrationData() const;
+    bool HasDetectionTraces() const { return static_cast<bool>(_detectionTraces); }
+    bool BoundaryWasCleared(unsigned side) const { return _detectionTraces && side < 6 && (_detectionTraces->clearFaces & (1U<<side)); }
+    const CutFemLevelSetData* DetectedFace(unsigned side) const { return _detectionTraces && side < 6 ? _detectionTraces->faces[side].get() : nullptr; }
+    bool AppendDetectedFaceEdgeRoots(unsigned face, unsigned edge, unsigned outer, long double lower, long double upper, std::vector<long double>& roots) const;
+    bool AppendDetectedEdgeRoots(unsigned side, unsigned outer, long double lower, long double upper, std::vector<long double>& roots) const;
     bool IsZeroOnBoundary(unsigned boundary) const;
     unsigned GetZeroBoundaryMask() const;
     void RestrictBoundary(unsigned boundary, CutFemLevelSetData& child) const;
@@ -921,6 +952,22 @@ class CutFemLevelSetData {
       _bernsteinPadding = inheritedPadding+8192*std::numeric_limits<long double>::epsilon()*norm;
     }
     void Classify() const;
+    struct DetectedEdge {
+      std::array<long double,2> roots = {};
+      unsigned count = 0;
+      bool positiveControl = false;
+    };
+    struct DetectionTraces {
+      unsigned clearFaces = 0;
+      unsigned checkedEdges = 0;
+      std::array<DetectedEdge,12> edges;
+      std::array<std::shared_ptr<const CutFemLevelSetData>,6> faces;
+    };
+    static void ValidateNodalValues(const std::vector<double>& nodes) { for(double value : nodes) if(!std::isfinite(value)) throw std::invalid_argument("Level-set nodal values must be finite."); }
+    static int BoundaryNodalPhase(GeomElType geometry, FEOrder family, const std::vector<double>& nodes);
+    bool AppendEdgeRoots(unsigned first, unsigned last, unsigned mid, unsigned outer, long double lower, long double upper, std::vector<long double>& roots) const;
+    int ClassifyBoundary() const;
+    static bool FaceHasZero(const CutFemLevelSetData& face, int sign);
     const std::vector<long double>& GetRootDerivative(unsigned axis) const {
       if(axis >= _rootDimension) throw std::out_of_range("Root derivative axis exceeds the original dimension.");
       if(!_rootGradientAvailable) throw std::logic_error("This slice omitted original-gradient context; restrict again from a prepared ancestor.");
@@ -1040,6 +1087,9 @@ class CutFemLevelSetData {
     bool _root = false;
     bool _rootGradientAvailable = true;
     mutable bool _classified = false;
+    Detection _detection = Detection::Precise;
+    mutable int _boundaryPhase = 2;
+    mutable std::shared_ptr<DetectionTraces> _detectionTraces;
     bool _degenerate = false;
     GeomElType _geometry = LINE;
     unsigned _dimension = 0;
@@ -1405,7 +1455,8 @@ inline bool CutFemLevelSetData::SplitBernstein(GeomElType geometry, const std::a
   const unsigned dimension = Dimension(geometry);
   const bool simplex = geometry == TRI || geometry == TET || geometry == WEDGE;
   const unsigned baseDimension = geometry == TET ? 3U : 2U;
-  static constexpr long double dyad[5] = {1,0.5L,0.25L,0.125L,0.0625L};
+  // Exact binomial weights for midpoint subdivision, degree zero through four.
+  static constexpr long double halfWeights[5][5] = {{1},{0.5L,0.5L},{0.25L,0.5L,0.25L},{0.125L,0.375L,0.375L,0.125L},{0.0625L,0.25L,0.375L,0.25L,0.0625L}};
   if(!simplex) {
     std::array<unsigned,3> strides = {1,1,1};
     for(unsigned axis = dimension-1; axis > 0; --axis) strides[axis-1] = strides[axis]*(orders[axis]+1);
@@ -1416,10 +1467,14 @@ inline bool CutFemLevelSetData::SplitBernstein(GeomElType geometry, const std::a
     const unsigned stride = strides[selectedAxis], degree = orders[selectedAxis];
     for(unsigned n = 0; n < count; ++n) {
       const unsigned index = (n/stride)%(degree+1), base = n-index*stride;
-      long double first = 0, second = 0, firstCorrection = 0, secondCorrection = 0;
-      for(unsigned k = 0; k <= index; ++k) Accumulate(Binomial(index,k)*dyad[index]*controls[base+k*stride],first,firstCorrection);
-      for(unsigned k = 0; k <= degree-index; ++k) Accumulate(Binomial(degree-index,k)*dyad[degree-index]*controls[base+(index+k)*stride],second,secondCorrection);
+      if(index == 0) { left[n] = controls[n]; continue; }
+      long double first = 0, second = 0, correction = 0;
+      for(unsigned k = 0; k <= index; ++k) Accumulate(halfWeights[index][k]*controls[base+k*stride],first,correction);
       left[n] = first;
+      // The midpoint control belongs to both children.
+      if(index == degree) { right[base] = first; right[n] = controls[n]; continue; }
+      correction = 0;
+      for(unsigned k = 0; k <= degree-index; ++k) Accumulate(halfWeights[degree-index][k]*controls[base+(index+k)*stride],second,correction);
       right[n] = second;
     }
     return true;
@@ -1475,11 +1530,11 @@ inline bool CutFemLevelSetData::SplitBernstein(GeomElType geometry, const std::a
       const unsigned degree = orders[selectedAxis];
       for(unsigned k = 0; k <= index; ++k) {
         source[selectedAxis] = k;
-        Accumulate(Binomial(index, k)*dyad[index]*controls[BernsteinIndex(geometry, orders, source)], firstValue, firstCorrection);
+        Accumulate(halfWeights[index][k]*controls[BernsteinIndex(geometry, orders, source)], firstValue, firstCorrection);
       }
       for(unsigned k = 0; k <= degree - index; ++k) {
         source[selectedAxis] = index + k;
-        Accumulate(Binomial(degree - index, k)*dyad[degree-index]*controls[BernsteinIndex(geometry, orders, source)], secondValue, secondCorrection);
+        Accumulate(halfWeights[degree-index][k]*controls[BernsteinIndex(geometry, orders, source)], secondValue, secondCorrection);
       }
     }
     else {
@@ -1496,7 +1551,7 @@ inline bool CutFemLevelSetData::SplitBernstein(GeomElType geometry, const std::a
         shifted[selectedSecond] -= k;
         std::array<unsigned, 3> source = indices[n];
         for(unsigned axis = 0; axis < baseDimension; ++axis) source[axis] = shifted[axis + 1];
-        Accumulate(Binomial(secondCount, k)*dyad[secondCount]*controls[BernsteinIndex(geometry, orders, source)], firstValue, firstCorrection);
+        Accumulate(halfWeights[secondCount][k]*controls[BernsteinIndex(geometry, orders, source)], firstValue, firstCorrection);
       }
       for(unsigned k = 0; k <= firstCount; ++k) {
         std::array<unsigned, 4> shifted = barycentric;
@@ -1504,7 +1559,7 @@ inline bool CutFemLevelSetData::SplitBernstein(GeomElType geometry, const std::a
         shifted[selectedSecond] += k;
         std::array<unsigned, 3> source = indices[n];
         for(unsigned axis = 0; axis < baseDimension; ++axis) source[axis] = shifted[axis + 1];
-        Accumulate(Binomial(firstCount, k)*dyad[firstCount]*controls[BernsteinIndex(geometry, orders, source)], secondValue, secondCorrection);
+        Accumulate(halfWeights[firstCount][k]*controls[BernsteinIndex(geometry, orders, source)], secondValue, secondCorrection);
       }
     }
     left[n] = firstValue;
@@ -1705,5 +1760,6 @@ inline unsigned CutFemLevelSetData::GetLineRoots(std::array<long double,2>& root
 #include "CutFemLevelSetDataAnalysis.hpp"
 #include "CutFemNodalSpaces.hpp"
 #include "CutFemLevelSetDataCharts.hpp"
+#include "CutFemBoundaryDetection.hpp"
 
 #endif

@@ -2570,6 +2570,8 @@ void TestReviewedWeightState() {
 
 void TestHexElements(const std::string& path, unsigned nodes, const std::string& moments, bool benchmark, int budget);
 void TestAxisCuts();
+void TestBoundaryDetection();
+void TestRecordedBoundaryDetection(const std::string& path);
 void TestSpatialFallback(GeomElType shape, bool benchmark);
 void ReplaySpatialFallback(GeomElType shape, const std::string& path, bool benchmark);
 void TestNodalFamilies(bool benchmark, bool curvedMaps);
@@ -2616,6 +2618,7 @@ int main(int argc, char** argv) {
         fallbackBenchmark = option == "--benchmark-spatial-fallback";
         if(i+1 < argc && argv[i+1][0] != '-') spatialFixture = argv[++i];
       }
+      else if(option == "--test-boundary-detection") { TestBoundaryDetection(); if(i+1 < argc) TestRecordedBoundaryDetection(argv[++i]); std::cout << checks << " boundary checks passed.\n"; return 0; }
       else if(option == "--test-axis-cuts") axisTests = true;
       else if(option == "--benchmark-hex-elements" && i+1 < argc) { hex27Fixture = argv[++i]; hexBenchmark = true; }
       else if(option == "--benchmark-capped-hex-elements" && i+1 < argc) { hex27Fixture = argv[++i]; hexBudget = 50000; }

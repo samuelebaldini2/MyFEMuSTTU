@@ -1,6 +1,7 @@
 #pragma once
 
 #include "TwoPhaseQuadrature.hpp"
+#include "TwoPhaseCutDetection.hpp"
 
 template <class PsiType>
 void FlagFinestMeshLevel(MultiLevelMesh& mlMsh, const PsiType& psi) {
@@ -31,7 +32,7 @@ void FlagFinestMeshLevel(MultiLevelMesh& mlMsh, const PsiType& psi) {
       for(unsigned k = 0; k < dim; ++k) x[k] = (*xv[k])(xDof);
       nodalValues[i] = psi(x);
     }
-    if(CutFemLevelSetData(static_cast<GeomElType>(msh.GetElementType(iel)),nodalValues,12).GetPhase() == 0) amrFlag->set(iel,2);
+    if(ClassifyTwoPhaseCell(static_cast<GeomElType>(msh.GetElementType(iel)),nodalValues) == 0) amrFlag->set(iel,2);
   }
 
   amrFlag->close();

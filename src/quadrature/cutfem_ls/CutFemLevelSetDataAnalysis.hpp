@@ -2,6 +2,9 @@
 #define FEMUS_CUT_FEM_LEVEL_SET_DATA_ANALYSIS_HPP
 
 inline void CutFemLevelSetData::InvalidateAnalysis() {
+  _detection = Detection::Precise;
+  _boundaryPhase = 2;
+  _detectionTraces.reset();
   _lineAnalysisReady = false;
   _zeroReady = false;
   _boundaryReady = false;

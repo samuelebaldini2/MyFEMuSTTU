@@ -129,9 +129,9 @@ class CutFemWeight_LS {
       EvaluateMomentWeightPair(positiveWeight,surfaceWeight);
     }
 
-    // Returns -1 or +1 only for a certified phase; zero retains every possible cut.
-    int GetLevelSetPhaseFromNodalValues(const std::vector<double>& nodalValues) const {
-      _preparedData.Reset(_geomElemType,nodalValues,_maximumCertificationDepth);
+    // Boundary mode assigns the exterior phase to enclosed interfaces.
+    int GetLevelSetPhaseFromNodalValues(const std::vector<double>& nodalValues, CutFemLevelSetData::Detection mode = CutFemLevelSetData::Detection::Precise) const {
+      _preparedData.Reset(_geomElemType,nodalValues,_maximumCertificationDepth,mode);
       return _preparedData.GetPhase();
     }
 
@@ -198,7 +198,8 @@ class CutFemWeight_LS {
     }
 
   private:
-    void GetSurfaceWeightComponents(const CutFemLevelSetData& data, const std::vector<std::vector<double>>& coordinates, std::vector<TypeIO>& positive, std::vector<TypeIO>* tangential, std::vector<std::vector<TypeIO>>& normals, double absolute, double relative, const FELevelSetMoments::OuterQuadratureRules& rules) {
+    void GetSurfaceWeightComponents(const CutFemLevelSetData& input, const std::vector<std::vector<double>>& coordinates, std::vector<TypeIO>& positive, std::vector<TypeIO>* tangential, std::vector<std::vector<TypeIO>>& normals, double absolute, double relative, const FELevelSetMoments::OuterQuadratureRules& rules) {
+      const CutFemLevelSetData& data = input.GetIntegrationData();
       if(_dim != 3) throw std::invalid_argument("Three normal surface weights require a three-dimensional element.");
       if(&positive == tangential) throw std::invalid_argument("Volume and tangential weights require distinct output vectors.");
       for(const std::vector<TypeIO>& component : normals) if(&component == &positive || &component == tangential) throw std::invalid_argument("Volume, tangential and normal weights require distinct output vectors.");
@@ -268,7 +269,8 @@ class CutFemWeight_LS {
       if(normals != nullptr) normals->assign(_nodalDeltaWeightCache.begin()+3,_nodalDeltaWeightCache.end());
     }
 
-    void GetPreparedWeightPair(const CutFemLevelSetData& data, std::vector<TypeIO>& positive, std::vector<TypeIO>& surface, double absolute, double relative, bool referenceSurface, const FELevelSetMoments::OuterQuadratureRules& rules, const std::vector<std::vector<double>>* coordinates = nullptr, bool inverseSurface = false, int normalComponent = -1, FELevelSetMoments::SharedSurfaceSlices* shared = nullptr) {
+    void GetPreparedWeightPair(const CutFemLevelSetData& input, std::vector<TypeIO>& positive, std::vector<TypeIO>& surface, double absolute, double relative, bool referenceSurface, const FELevelSetMoments::OuterQuadratureRules& rules, const std::vector<std::vector<double>>* coordinates = nullptr, bool inverseSurface = false, int normalComponent = -1, FELevelSetMoments::SharedSurfaceSlices* shared = nullptr) {
+      const CutFemLevelSetData& data = input.GetIntegrationData();
       if(data.GetGeometry() != _geomElemType || data.GetDimension() != _dim || data.GetRootDimension() != _dim || data.GetNodalValues().empty()) throw std::invalid_argument("Prepared weights require the matching native nodal element record.");
       const CutFemLevelSetData* previous = _activePreparedData;
       _activePreparedData = &data;

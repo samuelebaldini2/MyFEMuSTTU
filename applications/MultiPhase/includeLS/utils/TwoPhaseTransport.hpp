@@ -1,0 +1,659 @@
+#pragma once
+
+#include "TwoPhaseMarkerPoints.hpp"
+
+void RungeKutta4(std::vector<MyVector<double>> &X, MultiLevelSolution & mlSol, BBoxToIel & bbox, const std::vector<double> x_min, const std::vector<double> x_max, const std::vector<std::string> &velName, const unsigned vlevel, const double dt);
+
+// void rkStep(MultiLevelSolution & mlSol,
+//             BBoxToIel & bbox,
+//             const std::vector<double> x_min,
+//             const std::vector<double> x_max,
+//             const std::vector<MyVector<double>> &X,
+//             std::vector<std::vector<MyVector<double>>> &K,
+//             const unsigned rkStep,
+//             const std::vector<std::string> &velName,
+//             const unsigned vlevel,
+//             const double dt,
+//             const double c,
+//             const std::vector<double> &a);
+
+void rkStep(MultiLevelSolution& mlSol, BBoxToIel& bbox, const std::vector<double>& x_min, const std::vector<double>& x_max, const std::vector<MyVector<double>>& X, std::vector<std::vector<MyVector<double>>>& K, const unsigned rk, const std::vector<std::string>& velName, const unsigned vLevel, const double dt, const double c, const std::vector<double>& a, std::vector<bool>& failed);
+
+inline bool CheckPointBoundingBox(std::vector<MyVector<double>>& X, const unsigned i, const std::vector<double>& x_min, const std::vector<double>& x_max);
+
+void InterpolateSolution(LevelMarkers &l0, MultiLevelSolution &mlSol0, BBoxToIel &bbox, std::vector<MyVector<double>> &X, const std::vector< std::string >solName, const unsigned level, const double c);
+
+void ProjectSolution(MultiLevelSolution &mlSol0 /* target */, MultiLevelSolution &mlSol1 /* source */, BBoxToIel &bbox, const std::vector<double> x_min, const std::vector<double> x_max, const std::vector<std::string> solName, const unsigned s0Level, const unsigned s1Level, const std::vector<std::string> vName = {}, const unsigned vLevel = UINT_MAX, const Boundary& bd_inflow = Boundary(), const double dt = 0., const double time = 0., const double period = 0.);
+
+inline bool CheckPointBoundingBox(std::vector<MyVector<double>>& X, const unsigned i, const std::vector<double>& x_min, const std::vector<double>& x_max) {
+  const unsigned dim = X.size();
+  const double tol = 1.e-12;
+
+  // Check whether the entire point is admissible.
+  for(unsigned d = 0; d < dim; ++d) {
+    const double x = X[d][i];
+
+    if(!std::isfinite(x)) return false;
+
+    if(x < x_min[d] - tol || x > x_max[d] + tol) {
+      return false;
+    }
+  }
+
+  // Move boundary points slightly inside the domain.
+  for(unsigned d = 0; d < dim; ++d) {
+    if(X[d][i] <= x_min[d] + tol) {
+      X[d][i] = x_min[d] + tol;
+    }
+    else if(X[d][i] >= x_max[d] - tol) {
+      X[d][i] = x_max[d] - tol;
+    }
+  }
+
+  return true;
+}
+
+void ProjectSolution(MultiLevelSolution & mlSol0 /* marker receive */, MultiLevelSolution & mlSol1 /* marker send */, BBoxToIel & bbox, const std::vector<double> x_min, const std::vector<double> x_max, const std::vector<std::string> solName, const unsigned s0Level, const unsigned s1Level, const std::vector<std::string> vName, const unsigned vLevel, const Boundary & bd, const double dt, const double time, const double period) {
+  assert(!solName.empty());
+  const unsigned nFields = solName.size();
+
+  const unsigned solType = mlSol0.GetSolutionType(solName[0].c_str());
+
+  assert(solType <= 2);
+
+  for (unsigned k = 0; k < solName.size(); ++k) {
+    const unsigned solType0 = mlSol0.GetSolutionType(solName[k].c_str());
+
+    const unsigned solType1 = mlSol1.GetSolutionType(solName[k].c_str());
+
+    assert(solType0 == solType);
+    assert(solType1 == solType);
+  }
+
+  MultiLevelMesh &mlMsh0 = *mlSol0.GetMultilevelMesh();
+
+  // Extract all Psi grid points on the finest level of mlSol1
+  std::vector<MyVector<double>> X1;
+  GetAllSolutionPoints(mlSol1, solName[0], s1Level, X1);
+
+  // const unsigned dim = X1.size();
+  // const double tol = 1.e-12;
+
+  // for(unsigned i = X1[0].begin(); i < X1[0].end(); ++i) {
+  //   for(unsigned d = 0; d < dim; ++d) {
+  //     if(X1[d][i] <= x_min[d] + tol && X1[d][i] >= x_min[d] - tol) X1[d][i] = x_min[d];
+  //     else if(X1[d][i] >= x_max[d] - tol && X1[d][i] <= x_max[d] + tol) X1[d][i] = x_max[d];
+  //   }
+  // }
+
+  const unsigned dim = X1.size();
+
+  for(unsigned i = X1[0].begin(); i < X1[0].end(); ++i) {
+    if(!CheckPointBoundingBox(X1, i, x_min, x_max)) {
+      int iproc;
+      MPI_Comm_rank(MPI_COMM_WORLD, &iproc);
+
+      std::cerr << std::setprecision(17) << "ProjectSolution: invalid initial point" << ", rank = " << iproc << ", point = " << i;
+
+      for(unsigned d = 0; d < dim; ++d) {
+        std::cerr << ", x[" << d << "] = " << X1[d][i];
+      }
+
+      std::cerr << std::endl;
+
+      MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+  }
+
+  if(fabs(dt) > 1.0e-10) RungeKutta4(X1, mlSol0, bbox, x_min, x_max, vName, vLevel, dt);
+
+  LevelMarkers l0;
+  double useSol = 1.; // rather than solOld = 0.
+  InterpolateSolution(l0, mlSol0, bbox, X1, solName, s0Level, useSol);
+
+  MultiLevelMesh &mlMsh1 = *mlSol1.GetMultilevelMesh();
+  const unsigned level1 = s1Level;
+
+  Solution &sol1 = *mlSol1.GetLevel(level1);
+
+  for(unsigned k = 0; k < nFields; k++) {
+    const unsigned solIndex1 = mlSol1.GetIndex(solName[k].c_str());
+
+    auto &solVec1 = sol1._Sol[solIndex1];
+
+    const MyVector<double> &psiProjected = l0.GetFields()[k];
+    const std::vector<bool> &isInsideDomain = l0.GetPointInsideDomain();
+
+    // solVec1->zero();
+    // unsigned offset = psiProjected.begin();
+    // for (unsigned i = psiProjected.begin(); i < psiProjected.end(); ++i) {
+    //   if (isInsideDomain[i - offset]) {
+    //     solVec1->set(i, psiProjected[i]);
+    //   }
+    //   else { // TODO add boundarycondition for psi
+    //     // throw std::runtime_error("POINT OUTSIDE THE DOMAIN");
+    //     std::cerr << std::setprecision(17);
+    //     std::cerr << "POINT OUTSIDE THE DOMAIN" << std::endl;
+    //     std::cerr << X1[0][i] << " " << X1[1][i] << std::endl;
+    //     abort();
+    //     std::vector<double> x1 = (dim == 1) ? std::vector<double>({X1[0][i]})
+    //                              : (dim == 2) ? std::vector<double>({X1[0][i], X1[1][i]})
+    //                              : std::vector<double>({X1[0][i], X1[1][i], X1[2][i]});
+
+    //     double value = bd.getValue(x1, time + dt, period, dt);
+    //     solVec1->set(i, value);
+
+    //   }
+    // }
+    // solVec1->close();
+    const unsigned offset = psiProjected.begin();
+
+    for(unsigned i = psiProjected.begin(); i < psiProjected.end(); ++i) {
+      if(isInsideDomain[i - offset] && std::isfinite(psiProjected[i])) {
+        solVec1->set(i, psiProjected[i]);
+      }
+      else {
+        int iproc;
+        MPI_Comm_rank(MPI_COMM_WORLD, &iproc);
+
+        std::cerr << std::setprecision(17) << "PROJECT SOLUTION: INVALID INTERPOLATION" << ", rank = " << iproc << ", point = " << i << ", dt = " << dt;
+
+        for(unsigned d = 0; d < dim; ++d) {
+          std::cerr << ", x[" << d << "] = "<< X1[d][i];
+        }
+
+        std::cerr << std::endl;
+
+        MPI_Abort(MPI_COMM_WORLD, 1);
+      }
+    }
+
+    solVec1->close();
+  }
+}
+
+void TryRungeKutta4(std::vector<MyVector<double>>& X, MultiLevelSolution& mlSol, BBoxToIel& bbox, const std::vector<double>& x_min, const std::vector<double>& x_max, const std::vector<std::string>& velName, const unsigned vLevel, const double dt, std::vector<bool>& failed) {
+  const unsigned dim = X.size();
+
+  const unsigned first = X[0].begin();
+  const unsigned last = X[0].end();
+
+  failed.assign(last - first, false);
+
+  const unsigned rk_nsteps = 4;
+
+  // Frozen velocity field.
+  const std::vector<double> c = { 1., 1., 1., 1. };
+
+  const std::vector<std::vector<double>> a = { {}, {0.5}, {0., 0.5}, {0., 0., 1.} };
+
+  const std::vector<double> b = { 1. / 6., 1. / 3., 1. / 3., 1. / 6. };
+
+  const std::vector<MyVector<double>> Xold = X;
+
+  std::vector<std::vector<MyVector<double>>> K;
+
+  // Runge-Kutta stages.
+  for(unsigned rk = 0; rk < rk_nsteps; ++rk) {
+    rkStep(mlSol, bbox, x_min, x_max, Xold, K, rk, velName, vLevel, dt, c[rk], a[rk], failed);
+  }
+
+  // Compute final coordinates.
+  for(unsigned i = first; i < last; ++i) {
+    const unsigned p = i - first;
+
+    if(!failed[p]) {
+      for(unsigned d = 0; d < dim; ++d) {
+        for(unsigned rk = 0; rk < rk_nsteps; ++rk) {
+          X[d][i] += dt * b[rk] * K[rk][d][i];
+        }
+      }
+
+      if(!CheckPointBoundingBox(X, i, x_min, x_max)) {
+        failed[p] = true;
+      }
+    }
+
+    // Restore the original coordinates of rejected points.
+    if(failed[p]) {
+      for(unsigned d = 0; d < dim; ++d) {
+        X[d][i] = Xold[d][i];
+      }
+    }
+  }
+
+  // Check final coordinates against the physical mesh.
+  LevelMarkers l0;
+
+  InterpolateSolution(l0, mlSol, bbox, X, velName, vLevel, 1.);
+
+  const std::vector<bool>& inside = l0.GetPointInsideDomain();
+
+  assert(inside.size() == failed.size());
+
+  for(unsigned i = first; i < last; ++i) {
+    const unsigned p = i - first;
+
+    if(!inside[p]) {
+      failed[p] = true;
+    }
+
+    for(unsigned d = 0; d < dim; ++d) {
+      if(!std::isfinite(l0.GetFields()[d][i])) {
+        failed[p] = true;
+      }
+    }
+
+    if(failed[p]) {
+      for(unsigned d = 0; d < dim; ++d) {
+        X[d][i] = Xold[d][i];
+      }
+    }
+  }
+}
+
+void RungeKutta4Adaptive(std::vector<MyVector<double>>& X, MultiLevelSolution& mlSol, BBoxToIel& bbox, const std::vector<double>& x_min, const std::vector<double>& x_max, const std::vector<std::string>& velName, const unsigned vLevel, const double dt, const unsigned depth = 0) {
+  const unsigned dim = X.size();
+  const unsigned maxDepth = 10;
+
+  std::vector<bool> failed;
+
+  TryRungeKutta4(X, mlSol, bbox, x_min, x_max, velName, vLevel, dt, failed);
+
+  const unsigned first = X[0].begin();
+  const unsigned last = X[0].end();
+
+  std::vector<unsigned> failedIds;
+
+  for(unsigned i = first; i < last; ++i) {
+    if(failed[i - first]) {
+      failedIds.push_back(i);
+    }
+  }
+
+  const unsigned localFailed = failedIds.size();
+
+  unsigned globalFailed = 0;
+
+  MPI_Allreduce(&localFailed, &globalFailed, 1, MPI_UNSIGNED, MPI_SUM, MPI_COMM_WORLD);
+
+  if(globalFailed == 0) return;
+
+  int iproc;
+  MPI_Comm_rank(MPI_COMM_WORLD, &iproc);
+
+  if(iproc == 0) {
+    std::cout << "RK4 substepping:" << " failed points = " << globalFailed << ", depth = " << depth << ", dt = " << dt << std::endl;
+  }
+
+  // Stop if the maximum subdivision depth is reached.
+  if(depth >= maxDepth) {
+    for(unsigned j = 0; j < localFailed; ++j) {
+      const unsigned i = failedIds[j];
+
+      std::cerr << std::setprecision(17) << "RK4 FAILURE" << ", rank = " << iproc << ", point = " << i << ", dt = " << dt;
+
+      for(unsigned d = 0; d < dim; ++d) {
+        std::cerr << ", x[" << d << "] = " << X[d][i];
+      }
+
+      std::cerr << std::endl;
+    }
+
+    MPI_Abort(MPI_COMM_WORLD, 1);
+  }
+
+  // Extract only rejected points.
+  std::vector<MyVector<double>> Xfailed(dim);
+
+  for(unsigned d = 0; d < dim; ++d) {
+    std::vector<double> localX(localFailed);
+
+    for(unsigned j = 0; j < localFailed; ++j) {
+      localX[j] = X[d][failedIds[j]];
+    }
+
+    Xfailed[d].buildFromLocal(localX);
+  }
+
+  // First half step.
+  RungeKutta4Adaptive(Xfailed, mlSol, bbox, x_min, x_max, velName, vLevel, 0.5 * dt, depth + 1);
+
+  // Second half step.
+  RungeKutta4Adaptive(Xfailed, mlSol, bbox, x_min, x_max, velName, vLevel, 0.5 * dt, depth + 1);
+
+  // Copy corrected positions back to the original vector.
+  for(unsigned d = 0; d < dim; ++d) {
+    const unsigned failedOffset = Xfailed[d].begin();
+
+    for(unsigned j = 0; j < localFailed; ++j) {
+      X[d][failedIds[j]] = Xfailed[d][failedOffset + j];
+    }
+  }
+}
+
+void RungeKutta4(std::vector<MyVector<double>>& X, MultiLevelSolution& mlSol, BBoxToIel& bbox, const std::vector<double> x_min, const std::vector<double> x_max, const std::vector<std::string>& velName, const unsigned vLevel, const double dt) {
+  // Check and offset initial points.
+  for(unsigned i = X[0].begin(); i < X[0].end(); ++i) {
+    if(!CheckPointBoundingBox(X, i, x_min, x_max)) {
+      std::cerr << std::setprecision(17) << "RK4: invalid starting point" << ", point = " << i;
+
+      for(unsigned d = 0; d < X.size(); ++d) {
+        std::cerr << ", x[" << d << "] = " << X[d][i];
+      }
+
+      std::cerr << std::endl;
+
+      MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+  }
+
+  RungeKutta4Adaptive(X, mlSol, bbox, x_min, x_max, velName, vLevel, dt);
+}
+
+// void RungeKutta4(std::vector<MyVector<double>> &X,
+//                  MultiLevelSolution & mlSol,
+//                  BBoxToIel & bbox,
+//                  const std::vector<double> x_min,
+//                  const std::vector<double> x_max,
+//                  const std::vector<std::string> &velName,
+//                  const unsigned vLevel,
+//                  const double dt) {
+//   const unsigned &dim = X.size();
+//   const unsigned rk_nsteps = 4;
+//   // const std::vector <double> c_forward = {0., 0.5, 0.5, 1.};
+//   // const std::vector <double> c_backward = {1., 0.5, 0.5, 0.};
+//   // const std::vector <double> c = (dt > 0) ? c_forward : c_backward;
+//   const std::vector <double> c = {1., 1., 1., 1.};
+//   const std::vector<std::vector <double> > a = {{}, {0.5}, {0, 0.5}, {0., 0., 1.}};
+//   const std::vector <double> b = {1. / 6., 1. / 3., 1. / 3., 1. / 6.} ;
+//   std::vector<MyVector<double>> Xold = X;
+//   std::vector<std::vector<MyVector<double>>> K;
+//   for(unsigned rk = 0; rk < rk_nsteps; rk++) {
+//     rkStep(mlSol, bbox, x_min, x_max, X, K, rk, velName, vLevel, dt, c[rk], a[rk]);
+//   }
+//   for(unsigned rk = 0; rk < rk_nsteps; rk++) {
+//     for(unsigned d = 0; d < dim; d++) {
+//       for(unsigned i = X[d].begin(); i < X[d].end(); i++) {
+//         X[d][i] += dt * K[rk][d][i] * b[rk];
+//       }
+//     }
+//   }
+
+//   for(unsigned i = X[0].begin(); i < X[0].end(); ++i) {
+//     for(unsigned d = 0; d < dim; ++d) {
+//       if(X[d][i] < x_min[d]) {
+//         X[d][i] = x_min[d];
+//       }
+//       else if(X[d][i] > x_max[d]) {
+//         X[d][i] = x_max[d];
+//       }
+//     }
+//   }
+
+// }
+
+// void rkStep(MultiLevelSolution & mlSol,
+//             BBoxToIel & bbox,
+//             const std::vector<double> x_min,
+//             const std::vector<double> x_max,
+//             const std::vector<MyVector<double>> &X,
+//             std::vector<std::vector<MyVector<double>>> &K,
+//             const unsigned rkStep,
+//             const std::vector<std::string> &vName,
+//             const unsigned vLevel,
+//             const double dt,
+//             const double c,
+//             const std::vector<double> &a) {
+//   assert (a.size() == rkStep);
+//   assert(!vName.empty());
+//   const unsigned nFields = vName.size();
+
+//   assert(X.size() == nFields);
+
+//   assert(K.size() == rkStep);
+//   for (unsigned j = 0; j < rkStep; ++j) {
+//     assert(K[j].size() == nFields);
+//     for (unsigned d = 0; d < nFields; ++d) {
+//       assert(K[j][d].begin() == X[d].begin());
+//       assert(K[j][d].end()   == X[d].end());
+//     }
+//   }
+
+//   const unsigned velType =
+//     mlSol.GetSolutionType(vName[0].c_str());
+
+//   assert(velType <= 2);
+
+//   for (unsigned k = 0; k < vName.size(); ++k) {
+//     const unsigned velTypek =
+//       mlSol.GetSolutionType(vName[k].c_str());
+//     assert(velTypek == velType);
+//   }
+
+//   MultiLevelMesh &mlMsh = *mlSol.GetMultilevelMesh();
+
+//   //const unsigned nLevels = mlMsh.GetNumberOfLevels();
+
+//   // Extract all Psi grid points on the finest level of mlSol1
+//   std::vector<MyVector<double>> Xk = X;
+//   for(unsigned d = 0; d < nFields; d++) {
+//     for (unsigned i = Xk[d].begin(); i < Xk[d].end(); ++i) {
+//       for(unsigned j = 0; j < a.size(); j++) {
+//         Xk[d][i] += a[j] * K[j][d][i] * dt;
+//       }
+//     }
+//   }
+
+//   for(unsigned i = Xk[0].begin(); i < Xk[0].end(); ++i) {
+//     for(unsigned d = 0; d < nFields; ++d) {
+//       if(Xk[d][i] < x_min[d]) {
+//         Xk[d][i] = x_min[d];
+//       }
+//       else if(Xk[d][i] > x_max[d]) {
+//         Xk[d][i] = x_max[d];
+//       }
+//     }
+//   }
+
+//   LevelMarkers l0;
+
+//   InterpolateSolution(l0, mlSol, bbox, Xk, vName, vLevel,  c);
+
+//   K.resize(rkStep + 1);
+//   K[rkStep].resize(nFields);
+//   for(unsigned d = 0; d < nFields; d++) {
+//     K[rkStep][d] = l0.GetFields()[d];
+//   }
+//   if(rkStep > 0) { // to check if marker went out the domain
+//     const std::vector<bool> &isInsideDomain = l0.GetPointInsideDomain();
+//     const unsigned offset = K[rkStep][0].begin();
+//     const unsigned offsetp1 = K[rkStep][0].end();
+//     for (unsigned i = offset; i < offsetp1; ++i) {
+//       if (!isInsideDomain[i - offset]) {
+//         for(unsigned d = 0; d < nFields; d++) {
+//           K[rkStep][d][i] = K[rkStep - 1][d][i];
+//         }
+//       }
+//     }
+//   }
+// }
+
+void rkStep(MultiLevelSolution& mlSol, BBoxToIel& bbox, const std::vector<double>& x_min, const std::vector<double>& x_max, const std::vector<MyVector<double>>& X, std::vector<std::vector<MyVector<double>>>& K, const unsigned rk, const std::vector<std::string>& velName, const unsigned vLevel, const double dt, const double c, const std::vector<double>& a, std::vector<bool>& failed) {
+  const unsigned dim = X.size();
+
+  const unsigned first = X[0].begin();
+  const unsigned last = X[0].end();
+
+  assert(dim == velName.size());
+  assert(a.size() == rk);
+  assert(K.size() == rk);
+  assert(failed.size() == last - first);
+
+  std::vector<MyVector<double>> Xk = X;
+
+  // Compute intermediate RK coordinates.
+  for(unsigned i = first; i < last; ++i) {
+    const unsigned p = i - first;
+
+    if(failed[p]) continue;
+
+    for(unsigned d = 0; d < dim; ++d) {
+      for(unsigned j = 0; j < rk; ++j) {
+        Xk[d][i] += dt * a[j] * K[j][d][i];
+      }
+    }
+
+    // Reject points that genuinely leave the domain.
+    if(!CheckPointBoundingBox(Xk, i, x_min, x_max)) {
+      failed[p] = true;
+
+      if(rk == 0) {
+        std::cerr << std::setprecision(17) << "RK4: invalid initial coordinates" << ", point = " << i;
+
+        for(unsigned d = 0; d < dim; ++d) {
+          std::cerr << ", x[" << d << "] = " << X[d][i];
+        }
+
+        std::cerr << std::endl;
+
+        MPI_Abort(MPI_COMM_WORLD, 1);
+      }
+
+      // Restore valid coordinates before point localization.
+      for(unsigned d = 0; d < dim; ++d) {
+        Xk[d][i] = X[d][i];
+      }
+    }
+  }
+
+  LevelMarkers l0;
+
+  InterpolateSolution(l0, mlSol, bbox, Xk, velName, vLevel, c);
+
+  const std::vector<bool>& inside = l0.GetPointInsideDomain();
+
+  assert(inside.size() == failed.size());
+
+  K.push_back(l0.GetFields());
+
+  // Detect failed localization and invalid velocities.
+  for(unsigned i = first; i < last; ++i) {
+    const unsigned p = i - first;
+
+    if(!inside[p]) {
+      failed[p] = true;
+    }
+
+    for(unsigned d = 0; d < dim; ++d) {
+      if(!std::isfinite(K[rk][d][i])) {
+        failed[p] = true;
+      }
+    }
+
+    if(!failed[p]) continue;
+
+    // Reducing dt cannot correct an invalid initial point.
+    if(rk == 0) {
+      std::cerr << std::setprecision(17) << "RK4: invalid initial point" << ", point = " << i;
+
+      for(unsigned d = 0; d < dim; ++d) {
+        std::cerr << ", x[" << d << "] = " << X[d][i];
+      }
+
+      std::cerr << std::endl;
+
+      MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+
+    // Placeholder velocities.
+    // The entire RK step for this point will be rejected.
+    for(unsigned d = 0; d < dim; ++d) {
+      K[rk][d][i] = 0.;
+    }
+  }
+}
+
+void InterpolateSolution(LevelMarkers & l0, MultiLevelSolution & mlSol0, BBoxToIel & bbox, std::vector<MyVector<double>> &X, const std::vector< std::string >solName, const unsigned level, const double c) {
+  const unsigned &nFields = solName.size();
+  MultiLevelMesh &mlMsh0 = *mlSol0.GetMultilevelMesh();
+  const unsigned nLevels = level + 1u; //mlMsh0.GetNumberOfLevels();
+  assert(bbox.GetLevel() < nLevels);
+  const unsigned bboxLevels = nLevels - bbox.GetLevel();
+
+  std::vector<LevelMarkers> lX(bboxLevels);
+
+  bbox.GetInverseMappingOnCoarseLevel(X, l0, lX[0]);
+
+  for (unsigned k = 1; k < bboxLevels; ++k) {
+    bbox.Project(mlMsh0, lX[k - 1], lX[k]);
+  }
+
+  const unsigned level0 = nLevels - 1u;
+
+  Mesh &msh0 = *mlMsh0.GetLevel(level0);
+  Solution &sol0 = *mlSol0.GetLevel(level0);
+
+  LevelMarkers &lTop = lX.back();
+  lTop.GetFields().resize(nFields);
+
+  std::vector<MyVector<double>> &Xi = lTop.GetLocalCoordinates();
+  MyVector<unsigned> &Iel = lTop.GetElements();
+
+  const unsigned dim = Xi.size();
+
+  for(unsigned d = 0; d < nFields; d++) {
+    const unsigned solIndex0 = mlSol0.GetIndex(solName[d].c_str());
+
+    const unsigned solType = mlSol0.GetSolutionType(solName[d].c_str());
+
+    auto &solNew = sol0._Sol[solIndex0];
+    auto &solOld = ( fabs(c - 1.) < 1e-5) ? sol0._Sol[solIndex0] : sol0._SolOld[solIndex0];
+
+    std::vector<double> psiLocal;
+    psiLocal.resize(Iel.end() - Iel.begin(), 0.0);
+
+    std::vector<double> xi(dim);
+    std::vector<double> phi;
+
+    for (unsigned ip = Iel.begin(); ip < Iel.end(); ++ip) {
+      const unsigned iel = Iel[ip];
+      short unsigned ielType = msh0.GetElementType(iel);
+
+      for (unsigned k = 0; k < dim; ++k) {
+        xi[k] = Xi[k][ip];
+      }
+
+      const unsigned nDof = msh0.GetElementDofNumber(iel, solType);
+
+      phi.resize(nDof);
+
+      msh0._finiteElement[ielType][solType]->GetPhi(phi, xi);
+
+      double value = 0.0;
+      for (unsigned j = 0; j < nDof; ++j) {
+        const unsigned solDof = msh0.GetSolutionDof(j, iel, solType);
+        value += phi[j] * ((1. - c) * (*solOld)(solDof) + c * (*solNew)(solDof));
+      }
+
+      psiLocal[ip - Iel.begin()] = value;
+    }
+    lTop.GetFields()[d].buildFromLocal(psiLocal);
+  }
+
+  // Project Psi backward through the marker hierarchy
+  std::vector<std::vector<double>> Wfield_r;
+  std::vector<std::vector<double>> Wfield_s;
+
+  const bool backward = true;
+
+  for (int l = static_cast<int>(bboxLevels) - 1; l >= 1; --l) {
+    lX[l].RebuildLocalFromField(Wfield_r, nFields, backward);
+    lX[l - 1].SendLocalField(Wfield_r, Wfield_s);
+    lX[l - 1].RebuildFieldFromLocal(Wfield_s, nFields, backward);
+  }
+
+  lX[0].RebuildLocalFromField(Wfield_r, nFields, backward);
+  l0.SendLocalField(Wfield_r, Wfield_s);
+  l0.RebuildFieldFromLocal(Wfield_s, nFields, backward);
+}

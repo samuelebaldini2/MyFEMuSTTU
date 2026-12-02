@@ -1,10 +1,9 @@
 #pragma once
 
 // ex46-specific header-only level-set reinitialization.
-// Save alongside ex46.cpp and include AFTER ../includeLS/Utils.hpp.
-// Utils.hpp supplies TypeIO, SurfaceFitPrecision, surfaceQuadratureRules
-// and the CutFemWeight_LS implementation.
-// This header does not define or modify the shared NS quadrature objects.
+// Save alongside ex46.cpp. The existing include after Utils.hpp is valid.
+// Weighted H1 projection uses standard volumetric Gauss quadrature only.
+// No dependency on the Navier-Stokes surface integration configuration.
 
 #include <algorithm>
 #include <cmath>
@@ -21,15 +20,15 @@
 
 #include "MultiLevelSolution.hpp"
 #include "Fem.hpp"
-#include "Reinit.hpp"
+#include "../includeLS/Reinit.hpp"
 
 // Enriched reinitialization: only the finest-level Psi layout is used.
-namespace enriched_reinit {
+namespace ex46_reinit {
 
 using namespace femus;
 
 // The only run-time reinitialization option is the method. Numerical
-// parameters stay here, including the independent surface moment order.
+// parameters stay here, including the interface weight and band width.
 enum class ReinitMethod {
   Geometric,
   EnrichedNodal,
@@ -40,8 +39,8 @@ struct ReinitOptions {
   ReinitMethod method = ReinitMethod::Geometric;
   const double alpha = 1.;
   const double beta = 1.;
-  const double gamma = 1.e6;
-  const double quadTol = 1.e-10;
+  const double interfaceWeight = 100.;
+  const double bandWidth = 1.;
 };
 
 inline const char* ReinitMethodName(ReinitMethod method) {
@@ -252,97 +251,22 @@ inline void AssembleReinitEnrichment(const ReinitMeshData& m, NumericVector& ori
   CloseReinitSystem(m,p);
 }
 
-// Diagnostic only: evaluate the same scalar Gram matrix with a fresh rule.
-// Uniform coordinate scaling and positive LS scaling preserve the zero set.
-// The returned surface weight is restored to physical units.
-inline std::string ReinitGramProbe(const ReinitMeshData& m,
-                                 const ReinitElementData& c,
-                                 const ReinitOptions& /*o*/,
-                                 bool axisymmetric, double axisCoordinate,
-                                 unsigned order, bool scaleLS, bool scaleX,
-                                 double tol) {
-  std::ostringstream out;
-  out << std::scientific << std::setprecision(16)
-      << " order=" << order << " scaleLS=" << scaleLS
-      << " scaleX=" << scaleX << " tol=" << tol;
-  try {
-    using Rule=CutFemWeight_LS<TypeIO,SurfaceFitPrecision>;
-    Rule rule(static_cast<GeomElType>(m.geom),order,"legendre");
-    rule.SetDirectionValidation(0);
-    rule.SetOuterQuadratureRules(surfaceQuadratureRules);
-    if(m.dim==3) rule.SetSpatialFallback(true,50000);
-    auto g=c.g;
-    auto X=c.X;
-    double s=0.;
-    for(double v:g) s=std::max(s,std::abs(v));
-    if(scaleLS && s>0.) for(double& v:g) v/=s;
-    if(scaleX) for(unsigned d=0;d<m.dim;++d)
-      for(unsigned i=0;i<m.nd;++i) X[d][i]=(c.X[d][i]-c.X[d][0])/c.h;
-    const double surfaceScale=scaleX?std::pow(c.h,int(m.dim)-1):1.;
-    std::vector<TypeIO> pos,surf;
-    const auto warnings=FELevelSetMoments::QuadratureWarningCount();
-    rule.GetPhysicalSurfaceWeightsFromNodalGeometry(g,X,pos,surf,tol,tol);
-    const unsigned nq=rule.GetGaussQuadraturePointNumber();
-    if(surf.size()!=nq) throw std::runtime_error("probe weight size mismatch");
-    const double* qw=rule.GetGaussWeightPointer();
-    std::vector<const double*> qx(m.dim);
-    for(unsigned d=0;d<m.dim;++d) qx[d]=rule.GetGaussCoordinatePointer(d);
-    std::vector<double> G(m.nd*m.nd,0.),xi(m.dim),N;
-    double measure=0.,sumAbs=0.;
-    for(unsigned q=0;q<nq;++q) {
-      for(unsigned d=0;d<m.dim;++d) xi[d]=qx[d][q];
-      m.fe->GetPhi(N,xi);
-      double r=1.;
-      if(axisymmetric) { r=0.; for(unsigned i=0;i<m.nd;++i) r+=(c.X[0][i]-axisCoordinate)*N[i]; }
-      const double ds=qw[q]*surf[q]*surfaceScale*r;
-      measure+=ds; sumAbs+=std::abs(ds);
-      for(unsigned i=0;i<m.nd;++i) for(unsigned j=0;j<m.nd;++j) G[i*m.nd+j]+=ds*N[i]*N[j];
-    }
-    double gg=0.,ng=0.,nG=0.;
-    for(unsigned i=0;i<m.nd;++i) {
-      ng+=c.g[i]*c.g[i]; double v=0.;
-      for(unsigned j=0;j<m.nd;++j) { const double a=G[i*m.nd+j]; nG+=a*a; v+=a*c.g[j]; }
-      gg+=v*v;
-    }
-    const double defect=(nG>0. && ng>0.)?std::sqrt(gg/nG/ng):std::numeric_limits<double>::quiet_NaN();
-    out << " defect=" << defect << " measure=" << measure
-        << " sum_abs_weights=" << sumAbs << " Gnorm=" << std::sqrt(nG)
-        << " Gg_norm=" << std::sqrt(gg)
-        << " warnings=" << (FELevelSetMoments::QuadratureWarningCount()-warnings);
-  } catch(const std::exception& e) { out << " probe_failed=" << e.what(); }
-  return out.str();
-}
-
-// Second assembly: Q2 volume projection of the true Q4 product plus the
-// scalar physical surface Gram matrix on the ORIGINAL Q2 interface.
+// Second assembly: spatially weighted H1 projection of the actual Q4 product.
+// The original level set defines the weight; no cut-cell classification or
+// surface integration is required. Both H1 terms receive the same weight.
 inline void AssembleReinitProjection(const ReinitMeshData& m, NumericVector& original,
                               NumericVector& multiplier, const ReinitOptions& o,
                               bool axisymmetric, double axisCoordinate, ReinitLinearSystem& p) {
-  using Rule=CutFemWeight_LS<TypeIO,SurfaceFitPrecision>;
-  // Dedicated scalar rule, independent of the Navier-Stokes moment order.
-  // N_i*N_j belongs to Q4: total degree 8 for QUAD9 and 12 for HEX27.
-  // In axisymmetric QUAD9 the extra Q2 radial factor can raise the
-  // total degree to 12 on curved elements; use 12 conservatively.
-  const unsigned reinitMomentOrder = (m.dim == 2 && !axisymmetric) ? 8u : 12u;
-  Rule rule(static_cast<GeomElType>(m.geom),reinitMomentOrder,"legendre");
-  rule.SetDirectionValidation(0);
-  rule.SetOuterQuadratureRules(surfaceQuadratureRules);
-  if(m.dim==3) rule.SetSpatialFallback(true,50000);
-  const unsigned nq=rule.GetGaussQuadraturePointNumber();
-  if(m.rank==0) std::cout<<"[ReinitSurfaceRule] order="<<reinitMomentOrder
-                        <<" fitting_points="<<nq<<'\n';
-  const double* qw=rule.GetGaussWeightPointer();
-  std::vector<const double*> qx(m.dim);
-  for(unsigned k=0;k<m.dim;++k) qx[k]=rule.GetGaussCoordinatePointer(k);
+  const double start=MPI_Wtime();
   int ok=1;
-  unsigned long long localCut=0;
-  double localDefect=0.,localSurfaceSeconds=0.;
-  unsigned worstElement=std::numeric_limits<unsigned>::max();
-  double worstGnorm=0.,worstGgNorm=0.,worstMeasure=0.,worstAbsWeights=0.,worstVolumeNorm=0.;
+  double localMin=std::numeric_limits<double>::max(), localMax=0.;
+  unsigned long long localBand=0,localPoints=0;
   try {
     for(unsigned e=m.mesh._elementOffset[m.rank];e<m.mesh._elementOffset[m.rank+1];++e) {
       ReinitElementData c(m,e,original,multiplier);
       const double a=o.beta*c.h*c.h;
+      double gScale=0.;
+      for(double v:c.g) gScale=std::max(gScale,std::abs(v));
       std::vector<PetscScalar> A(m.nd*m.nd,0.), b(m.nd,0.);
       std::vector<double> N,grad,dg(m.dim),dw(m.dim),dp(m.dim);
       for(unsigned q=0;q<m.fe->GetGaussPointNumber();++q) {
@@ -353,7 +277,21 @@ inline void AssembleReinitProjection(const ReinitMeshData& m, NumericVector& ori
           g+=c.g[i]*N[i]; w+=c.t[i]*N[i];
           for(unsigned k=0;k<m.dim;++k) { dg[k]+=c.g[i]*grad[i*m.dim+k]; dw[k]+=c.t[i]*grad[i*m.dim+k]; }
         }
-        for(unsigned k=0;k<m.dim;++k) dp[k]=w*dg[k]+g*dw[k];
+        double gradNorm=0.;
+        for(unsigned k=0;k<m.dim;++k) {
+          dp[k]=w*dg[k]+g*dw[k];
+          gradNorm=std::hypot(gradNorm,dg[k]);
+        }
+        const double scale=o.bandWidth*std::max(c.h*gradNorm,1.e-12*gScale);
+        if(!std::isfinite(g)||!std::isfinite(scale)) throw std::runtime_error("Nonfinite reinit interface weight input");
+        // If g is identically zero on an element, no distance proxy is defined.
+        // Treat it as zero distance rather than dividing by zero.
+        const double s=scale>0.?g/scale:0.;
+        const double rho=1.+o.interfaceWeight*std::exp(-s*s);
+        weight*=rho;
+        localMin=std::min(localMin,rho); localMax=std::max(localMax,rho);
+        ++localPoints;
+        if(std::abs(s)<=1.) ++localBand;
         for(unsigned i=0;i<m.nd;++i) {
           double v=g*w*N[i];
           for(unsigned k=0;k<m.dim;++k) v+=a*dp[k]*grad[i*m.dim+k];
@@ -365,100 +303,27 @@ inline void AssembleReinitProjection(const ReinitMeshData& m, NumericVector& ori
           }
         }
       }
-      const double start=MPI_Wtime();
-      if(rule.GetLevelSetPhaseFromNodalValues(c.g)==0) {
-        ++localCut;
-        std::vector<TypeIO> pos,surf;
-        const auto warnings=FELevelSetMoments::QuadratureWarningCount();
-        rule.GetPhysicalSurfaceWeightsFromNodalGeometry(c.g,c.X,pos,surf,o.quadTol,o.quadTol);
-        if(surf.size()!=nq) throw std::runtime_error("Reinit surface rule mismatch");
-        if(FELevelSetMoments::QuadratureWarningCount()>warnings)
-          std::cerr<<"[Reinit rank "<<m.rank<<"] surface quadrature warning, element "<<e<<'\n';
-        std::vector<double> G(m.nd*m.nd,0.),xi(m.dim);
-        double measure=0.,sumAbs=0.;
-        for(unsigned q=0;q<nq;++q) {
-          for(unsigned k=0;k<m.dim;++k) xi[k]=qx[k][q];
-          m.fe->GetPhi(N,xi);
-          // Physical metric is ALREADY in surf. No volume Jacobian here.
-          // Do not clip signed equivalent weights or extrapolated radial factor.
-          double r=1.;
-          if(axisymmetric) { r=0.; for(unsigned i=0;i<m.nd;++i) r+=(c.X[0][i]-axisCoordinate)*N[i]; }
-          const double ds=qw[q]*surf[q]*r;
-          measure+=ds; sumAbs+=std::abs(ds);
-          for(unsigned i=0;i<m.nd;++i) for(unsigned j=0;j<m.nd;++j) G[i*m.nd+j]+=ds*N[i]*N[j];
-        }
-        double volumeNorm=0.;
-        for(auto a:A) volumeNorm+=PetscRealPart(a)*PetscRealPart(a);
-        double normG=0.,normg=0.,normGg=0.;
-        for(unsigned i=0;i<m.nd;++i) {
-          normg+=c.g[i]*c.g[i]; double v=0.;
-          for(unsigned j=0;j<m.nd;++j) {
-            const double gij=G[i*m.nd+j];
-            normG+=gij*gij; v+=gij*c.g[j];
-            A[i*m.nd+j]+=2.*o.gamma*c.h*gij;
-          }
-          normGg+=v*v;
-        }
-        if(!std::isfinite(normG)||!std::isfinite(normg)||!std::isfinite(normGg))
-          throw std::runtime_error("Invalid surface Gram matrix");
-        if(normG>0. && normg>0.) {
-          const double defect=std::sqrt(normGg/normG/normg);
-          if(defect>localDefect) {
-            localDefect=defect; worstElement=e; worstGnorm=std::sqrt(normG);
-            worstGgNorm=std::sqrt(normGg); worstMeasure=measure;
-            worstAbsWeights=sumAbs; worstVolumeNorm=std::sqrt(volumeNorm);
-          }
-        }
-      }
-      localSurfaceSeconds+=MPI_Wtime()-start;
       AddReinitElement(m,p,c,A,b);
     }
   } catch(const std::exception& e) { ok=0; std::cerr<<"[Reinit rank "<<m.rank<<"] "<<e.what()<<'\n'; }
-  if(!ReinitAllValid(ok)) throw std::runtime_error("Projection assembly failed");
+  if(!ReinitAllValid(ok)) throw std::runtime_error("Weighted H1 projection assembly failed");
   CloseReinitSystem(m,p);
-  unsigned long long cut=0; double defect=0.,seconds=0.;
-  MPI_Allreduce(&localCut,&cut,1,MPI_UNSIGNED_LONG_LONG,MPI_SUM,m.comm);
-  MPI_Allreduce(&localDefect,&defect,1,MPI_DOUBLE,MPI_MAX,m.comm);
-  MPI_Allreduce(&localSurfaceSeconds,&seconds,1,MPI_DOUBLE,MPI_MAX,m.comm);
+  double minWeight=0.,maxWeight=0.,seconds=0.,elapsed=MPI_Wtime()-start;
+  unsigned long long band=0,points=0;
+  MPI_Allreduce(&localMin,&minWeight,1,MPI_DOUBLE,MPI_MIN,m.comm);
+  MPI_Allreduce(&localMax,&maxWeight,1,MPI_DOUBLE,MPI_MAX,m.comm);
+  MPI_Allreduce(&localBand,&band,1,MPI_UNSIGNED_LONG_LONG,MPI_SUM,m.comm);
+  MPI_Allreduce(&localPoints,&points,1,MPI_UNSIGNED_LONG_LONG,MPI_SUM,m.comm);
+  MPI_Allreduce(&elapsed,&seconds,1,MPI_DOUBLE,MPI_MAX,m.comm);
   if(m.rank==0) {
     std::ostringstream out;
-    out<<std::scientific<<std::setprecision(16)
-       <<"[ReinitGram] cut="<<cut<<" max_normalized_Gg="<<defect
-       <<" seconds="<<seconds<<'\n';
+    out<<std::scientific<<std::setprecision(8)
+       <<"[ReinitWeightedH1] interface_weight="<<o.interfaceWeight
+       <<" band_width_h="<<o.bandWidth
+       <<" min_weight="<<minWeight<<" max_weight="<<maxWeight
+       <<" band_points="<<band<<" total_points="<<points
+       <<" assembly_seconds="<<seconds<<'\n';
     std::cout<<out.str()<<std::flush;
-  }
-  // Diagnose the global worst cell only, before aborting. No change to the
-  // accepted integration or to the actual assembled matrix.
-  if(defect>1.e-10) {
-    int candidate=(localDefect==defect)?static_cast<int>(m.rank):std::numeric_limits<int>::max();
-    int owner=0;
-    MPI_Allreduce(&candidate,&owner,1,MPI_INT,MPI_MIN,m.comm);
-    if(static_cast<int>(m.rank)==owner && worstElement!=std::numeric_limits<unsigned>::max()) {
-      ReinitElementData c(m,worstElement,original,multiplier);
-      std::ostringstream out;
-      out<<std::scientific<<std::setprecision(16)
-         <<"[ReinitGramBadCell] rank="<<m.rank<<" element="<<worstElement
-         <<" h="<<c.h<<" defect="<<localDefect<<" measure="<<worstMeasure
-         <<" sum_abs_weights="<<worstAbsWeights<<" Gnorm="<<worstGnorm
-         <<" Gg_norm="<<worstGgNorm<<" volume_matrix_norm="<<worstVolumeNorm
-         <<" penalty_to_volume_norm="<<2.*o.gamma*c.h*worstGnorm/std::max(worstVolumeNorm,1.e-300)<<'\n';
-      for(unsigned i=0;i<m.nd;++i) {
-        out<<"  node="<<i<<" dof="<<c.ids[i]<<" psi="<<c.g[i];
-        for(unsigned d=0;d<m.dim;++d) out<<" x["<<d<<"]="<<c.X[d][i];
-        out<<'\n';
-      }
-      out<<"[ReinitGramProbe] fresh"<<ReinitGramProbe(m,c,o,axisymmetric,axisCoordinate,reinitMomentOrder,false,false,o.quadTol)<<'\n';
-      out<<"[ReinitGramProbe] LS-normalized"<<ReinitGramProbe(m,c,o,axisymmetric,axisCoordinate,reinitMomentOrder,true,false,o.quadTol)<<'\n';
-      out<<"[ReinitGramProbe] local-coordinates"<<ReinitGramProbe(m,c,o,axisymmetric,axisCoordinate,reinitMomentOrder,false,true,o.quadTol)<<'\n';
-      out<<"[ReinitGramProbe] tighter-tolerance"<<ReinitGramProbe(m,c,o,axisymmetric,axisCoordinate,reinitMomentOrder,false,false,o.quadTol*1.e-2)<<'\n';
-      const unsigned higher=std::min(18u,std::max(8u,reinitMomentOrder+2u));
-      if(higher>reinitMomentOrder)
-        out<<"[ReinitGramProbe] higher-order"<<ReinitGramProbe(m,c,o,axisymmetric,axisCoordinate,higher,false,false,o.quadTol)<<'\n';
-      std::cerr<<out.str()<<std::flush;
-    }
-    // Prevent other ranks aborting while the owner is printing probes.
-    MPI_Barrier(m.comm);
-    throw std::runtime_error("Reinit surface Gram null defect exceeds 1e-10");
   }
 }
 

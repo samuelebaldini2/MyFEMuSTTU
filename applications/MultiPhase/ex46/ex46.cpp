@@ -988,7 +988,7 @@ int main(int argc, char **argv) {
         // UpdateColorFunction(*mlsol1, psiName, cName);
         // const double hF = GetMaxElementH(mlmsh1->GetLevel(levelF), levelF);
         // RemoveUnsupportedInterfaces(*mlsol1,psiName,cName,levelC,levelF,hC,hF > 0. ? hF : hC);
-        // CheckCutCellRefinementBand(*mlsol1, cName, levelF);
+        CheckCutCellRefinementBand(*mlsol1, cName, levelF);
 
         for(unsigned i = 0; i < cfw.size(); i++) cfw[i]->ClearMap();
         if(cutFemIntegration == CutFemIntegration::Quadratic) {

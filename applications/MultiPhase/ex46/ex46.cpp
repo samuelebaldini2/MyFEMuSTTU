@@ -37,7 +37,8 @@ using namespace femus;
 #include "../includeLS/BBoxToIel.hpp"
 #include "../includeLS/ElementTopology.hpp"
 #include "../includeLS/GradientApproximation.hpp"
-#include "../includeLS/LevelSetMarkers.hpp"
+// #include "../includeLS/LevelSetMarkers.hpp"
+#include "../includeLS/LevelSetMarkersCurved.hpp"
 #include "../includeLS/Mollifier.hpp"
 #include "../includeLS/Psi.hpp"
 #include "../includeLS/Reinit.hpp"
@@ -46,6 +47,7 @@ using namespace femus;
 #include "../includeLS/GhostPenalty.hpp"
 #include "../includeLS/GhostPenaltyDGP.hpp"
 #include "../includeLS/GhostPenaltySparsityPattern.hpp"
+
 
 
 bool printdb = false;
@@ -465,7 +467,8 @@ int main(int argc, char **argv) {
       MultiLevelSolution *mlsol1 = &mlSol1;
 
       // Initialize markers object
-      LevelSetMarkers markers(psiName, dim);
+      // LevelSetMarkers markers(psiName, dim);
+      LevelSetMarkersCurved markers(psiName, dim);
 
       // Load coarse mesh and build uniform refinement levels
       // if (simulation == SimulationCase::PAR) mlmsh1->ReadCoarseMesh(meshName.c_str(), "seventh", scalingFactor);

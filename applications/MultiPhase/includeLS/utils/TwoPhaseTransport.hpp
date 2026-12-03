@@ -26,6 +26,14 @@ enum class RK4FaceType {
 static std::vector<RK4FaceType> rk4MinFace;
 static std::vector<RK4FaceType> rk4MaxFace;
 
+inline bool RK4ConstrainedCoordinate(
+    const std::vector<MyVector<double>>& X,
+    const unsigned i,
+    const unsigned d,
+    const std::vector<double>& x_min,
+    const std::vector<double>& x_max,
+    double& value);
+
 void rkStep(MultiLevelSolution& mlSol, BBoxToIel& bbox, const std::vector<double>& x_min, const std::vector<double>& x_max, const std::vector<MyVector<double>>& X, std::vector<std::vector<MyVector<double>>>& K, const unsigned rk, const std::vector<std::string>& velName, const unsigned vLevel, const double dt, const double c, const std::vector<double>& a, std::vector<bool>& failed);
 
 inline bool CheckPointBoundingBox(std::vector<MyVector<double>>& X, const unsigned i, const std::vector<double>& x_min, const std::vector<double>& x_max);
@@ -34,29 +42,64 @@ void InterpolateSolution(LevelMarkers &l0, MultiLevelSolution &mlSol0, BBoxToIel
 
 void ProjectSolution(MultiLevelSolution &mlSol0 /* target */, MultiLevelSolution &mlSol1 /* source */, BBoxToIel &bbox, const std::vector<double> x_min, const std::vector<double> x_max, const std::vector<std::string> solName, const unsigned s0Level, const unsigned s1Level, const std::vector<std::string> vName = {}, const unsigned vLevel = UINT_MAX, const Boundary& bd_inflow = Boundary(), const double dt = 0., const double time = 0., const double period = 0.);
 
-inline bool CheckPointBoundingBox(std::vector<MyVector<double>>& X, const unsigned i, const std::vector<double>& x_min, const std::vector<double>& x_max) {
+// inline bool CheckPointBoundingBox(std::vector<MyVector<double>>& X, const unsigned i, const std::vector<double>& x_min, const std::vector<double>& x_max) {
+//   const unsigned dim = X.size();
+//   const double tol = 1.e-12;
+
+//   // Check whether the entire point is admissible.
+//   for(unsigned d = 0; d < dim; ++d) {
+//     const double x = X[d][i];
+
+//     if(!std::isfinite(x)) return false;
+
+//     if(x < x_min[d] - tol || x > x_max[d] + tol) {
+//       return false;
+//     }
+//   }
+
+//   // Move boundary points slightly inside the domain.
+//   for(unsigned d = 0; d < dim; ++d) {
+//     if(X[d][i] <= x_min[d] + tol) {
+//       X[d][i] = x_min[d] + tol;
+//     }
+//     else if(X[d][i] >= x_max[d] - tol) {
+//       X[d][i] = x_max[d] - tol;
+//     }
+//   }
+
+//   return true;
+// }
+
+inline bool CheckPointBoundingBox(
+    std::vector<MyVector<double>>& X,
+    const unsigned i,
+    const std::vector<double>& x_min,
+    const std::vector<double>& x_max) {
+
   const unsigned dim = X.size();
   const double tol = 1.e-12;
 
-  // Check whether the entire point is admissible.
   for(unsigned d = 0; d < dim; ++d) {
+
     const double x = X[d][i];
 
-    if(!std::isfinite(x)) return false;
-
-    if(x < x_min[d] - tol || x > x_max[d] + tol) {
+    if(!std::isfinite(x))
       return false;
-    }
+
+    if(x < x_min[d] - tol ||
+       x > x_max[d] + tol)
+      return false;
   }
 
-  // Move boundary points slightly inside the domain.
+  // Correct roundoff excursions without moving
+  // boundary points into the interior.
   for(unsigned d = 0; d < dim; ++d) {
-    if(X[d][i] <= x_min[d] + tol) {
-      X[d][i] = x_min[d] + tol;
-    }
-    else if(X[d][i] >= x_max[d] - tol) {
-      X[d][i] = x_max[d] - tol;
-    }
+
+    if(X[d][i] < x_min[d])
+      X[d][i] = x_min[d];
+
+    else if(X[d][i] > x_max[d])
+      X[d][i] = x_max[d];
   }
 
   return true;

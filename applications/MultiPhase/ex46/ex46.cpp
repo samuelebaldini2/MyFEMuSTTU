@@ -472,8 +472,38 @@ int main(int argc, char **argv) {
 
       Boundary zero_bd;
 
+      const bool enableBoundaryAudit = true;
+
+      const std::string boundaryAuditPrefix =
+          "boundary_audit_LC" + std::to_string(levelC) +
+          "_LF" + std::to_string(levelF) +
+          "_NS" + std::to_string(nSteps);
+
+      auto BoundaryAudit = [&](
+          MultiLevelSolution& sol,
+          const unsigned step,
+          const std::string& stage,
+          const bool reset = false) {
+
+        if(!enableBoundaryAudit) return;
+
+        CheckBoundaryInterfaceGeneration(
+            sol,
+            psiName,
+            x_min,
+            x_max,
+            step,
+            stage,
+            boundaryAuditPrefix,
+            reset);
+      };
+
       InitLevelSet(mlSol0, psiName, psi);
       // UpdateColorFunction(mlSol0, psiName, cName);
+
+      
+
+      BoundaryAudit(mlSol0, 0, "INITIAL", true);
 
       // Export solution to VTK (selected levels)
       std::vector<std::string> variablesToBePrinted = {"All"};
@@ -503,6 +533,8 @@ int main(int argc, char **argv) {
 
       mlsol0->AttachSetBoundaryConditionFunction(SetBoundaryCondition);
       mlsol0->GenerateBdc("All");
+
+      BoundaryAudit(*mlsol0, 0, "INITIAL_AFTER_BDC");
 
       LevelSetDiagnostics diagnostics = ComputeLevelSetDiagnostics(*mlsol0, psiName, vName, pName, levelC, simulation, cfg, symmetric, axisymmetric, axisCoordinate, symmetryCoordinates);
 
@@ -597,6 +629,8 @@ int main(int argc, char **argv) {
       }
 
       for (unsigned t = 1; t <= 1 + nSteps; t++) {
+
+        BoundaryAudit(*mlsol0, t, "NEXT_STEP");
 
         std::cout << "==============================================\n";
         std::cout << "  ITERATION " << t << std::endl;
@@ -959,8 +993,14 @@ int main(int argc, char **argv) {
         //   reinit.updateSolution();
         // }
 
+        BoundaryAudit(*mlsol0, t, "BEFORE_REINIT");
+
         if(t % nReinit == 0) {
           enriched_reinit::Reinitialize(*mlsol0,psiName,m,X0,bbox,reinitOptions,axisymmetric != 0,axisCoordinate);
+
+          BoundaryAudit(*mlsol0, t, "AFTER_REINIT");
+
+
           markers.GetCutElementPoints(*mlsol0, X0, X0Iel, inflow_markers);
         }
 
@@ -1000,15 +1040,21 @@ int main(int argc, char **argv) {
         mlsol1->GenerateBdc("All");
 
         ProjectSolution(*mlsol0, *mlsol1, bbox, x_min, x_max, {psiName}, levelF, levelF, vName, levelC, zero_bd, -dt, time, period);
+        BoundaryAudit(*mlsol1, t, "AFTER_TRANSPORT");
         ProjectSolution(*mlsol0, *mlsol1, bbox, x_min, x_max, vName, levelC, levelC);
         ProjectSolution(*mlsol0, *mlsol1, bbox, x_min, x_max, pName, levelC, levelC);
+        BoundaryAudit(
+    *mlsol1, t, "AFTER_FIELD_PROJECTION");
 
         for(unsigned d = 0; d < dim; ++d) {
           mlsol1->GenerateBdc(vName[d].c_str());
         }
+        BoundaryAudit(*mlsol1, t, "AFTER_BDC");
 
         UpdateColorFunction(*mlsol1, psiName, cName);
         if(levelC < levelF) RestrictPWDCField(*mlsol1, cName, levelC, levelF);
+        BoundaryAudit(
+    *mlsol1, t, "AFTER_COLOR_UPDATE");
 
         // UpdateColorFunction(*mlsol1, psiName, cName);
         // const double hF = GetMaxElementH(mlmsh1->GetLevel(levelF), levelF);

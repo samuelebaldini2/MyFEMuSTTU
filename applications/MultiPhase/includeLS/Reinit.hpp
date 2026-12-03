@@ -409,7 +409,7 @@ class Reinit {
       // >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
       // Projection loop
       int it = 0;
-      int max_it = 10;
+      int max_it = 50;
       double tol = (dim == 2) ? 1.e-8 : 1.e-6;
       while (it++ < max_it) {
 

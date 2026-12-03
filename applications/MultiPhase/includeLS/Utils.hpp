@@ -16,3 +16,4 @@
 #include "utils/TwoPhaseConvergence.hpp"
 #include "utils/TwoPhaseBurstingBubble.hpp"
 #include "utils/TwoPhaseParasiticCurrents.hpp"
+#include "TwoPhaseBoundaryDiagnostics.hpp"

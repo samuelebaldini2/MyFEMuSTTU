@@ -17,6 +17,15 @@ void RungeKutta4(std::vector<MyVector<double>> &X, MultiLevelSolution & mlSol, B
 //             const double c,
 //             const std::vector<double> &a);
 
+enum class RK4FaceType {
+  Open,
+  Slip,
+  Wall
+};
+
+static std::vector<RK4FaceType> rk4MinFace;
+static std::vector<RK4FaceType> rk4MaxFace;
+
 void rkStep(MultiLevelSolution& mlSol, BBoxToIel& bbox, const std::vector<double>& x_min, const std::vector<double>& x_max, const std::vector<MyVector<double>>& X, std::vector<std::vector<MyVector<double>>>& K, const unsigned rk, const std::vector<std::string>& velName, const unsigned vLevel, const double dt, const double c, const std::vector<double>& a, std::vector<bool>& failed);
 
 inline bool CheckPointBoundingBox(std::vector<MyVector<double>>& X, const unsigned i, const std::vector<double>& x_min, const std::vector<double>& x_max);
@@ -209,6 +218,15 @@ void TryRungeKutta4(std::vector<MyVector<double>>& X, MultiLevelSolution& mlSol,
         }
       }
 
+      for(unsigned d = 0; d < dim; ++d) {
+
+        double value;
+
+        if(RK4ConstrainedCoordinate(
+            Xold, i, d, x_min, x_max, value))
+          X[d][i] = value;
+      }
+
       if(!CheckPointBoundingBox(X, i, x_min, x_max)) {
         failed[p] = true;
       }
@@ -254,7 +272,7 @@ void TryRungeKutta4(std::vector<MyVector<double>>& X, MultiLevelSolution& mlSol,
 
 void RungeKutta4Adaptive(std::vector<MyVector<double>>& X, MultiLevelSolution& mlSol, BBoxToIel& bbox, const std::vector<double>& x_min, const std::vector<double>& x_max, const std::vector<std::string>& velName, const unsigned vLevel, const double dt, const unsigned depth = 0) {
   const unsigned dim = X.size();
-  const unsigned maxDepth = 10;
+  const unsigned maxDepth = 20;
 
   std::vector<bool> failed;
 
@@ -479,6 +497,51 @@ void RungeKutta4(std::vector<MyVector<double>>& X, MultiLevelSolution& mlSol, BB
 //   }
 // }
 
+inline bool RK4ConstrainedCoordinate(
+    const std::vector<MyVector<double>>& X,
+    const unsigned i,
+    const unsigned d,
+    const std::vector<double>& x_min,
+    const std::vector<double>& x_max,
+    double& value) {
+
+  const double tol = 1.e-12;
+  bool wall = false;
+
+  value = X[d][i];
+
+  for(unsigned k = 0; k < X.size(); ++k) {
+
+    RK4FaceType type = RK4FaceType::Open;
+    double bound = X[k][i];
+
+    if(k < rk4MinFace.size() &&
+       rk4MinFace[k] != RK4FaceType::Open &&
+       std::abs(X[k][i] - x_min[k]) <= tol) {
+
+      type = rk4MinFace[k];
+      bound = x_min[k];
+    }
+    else if(k < rk4MaxFace.size() &&
+            rk4MaxFace[k] != RK4FaceType::Open &&
+            std::abs(X[k][i] - x_max[k]) <= tol) {
+
+      type = rk4MaxFace[k];
+      bound = x_max[k];
+    }
+
+    if(type == RK4FaceType::Wall)
+      wall = true;
+
+    if(k == d && type != RK4FaceType::Open) {
+      value = bound;
+      return true;
+    }
+  }
+
+  return wall;
+}
+
 void rkStep(MultiLevelSolution& mlSol, BBoxToIel& bbox, const std::vector<double>& x_min, const std::vector<double>& x_max, const std::vector<MyVector<double>>& X, std::vector<std::vector<MyVector<double>>>& K, const unsigned rk, const std::vector<std::string>& velName, const unsigned vLevel, const double dt, const double c, const std::vector<double>& a, std::vector<bool>& failed) {
   const unsigned dim = X.size();
 
@@ -502,6 +565,15 @@ void rkStep(MultiLevelSolution& mlSol, BBoxToIel& bbox, const std::vector<double
       for(unsigned j = 0; j < rk; ++j) {
         Xk[d][i] += dt * a[j] * K[j][d][i];
       }
+    }
+
+    for(unsigned d = 0; d < dim; ++d) {
+
+      double value;
+
+      if(RK4ConstrainedCoordinate(
+          X, i, d, x_min, x_max, value))
+        Xk[d][i] = value;
     }
 
     // Reject points that genuinely leave the domain.
@@ -551,7 +623,34 @@ void rkStep(MultiLevelSolution& mlSol, BBoxToIel& bbox, const std::vector<double
       }
     }
 
-    if(!failed[p]) continue;
+    // if(!failed[p]) continue;
+    if(!failed[p]) {
+
+      for(unsigned d = 0; d < dim; ++d) {
+
+        double value;
+
+        if(RK4ConstrainedCoordinate(
+            X, i, d, x_min, x_max, value)) {
+
+          // Check the interpolated velocity BEFORE correcting it.
+          if(std::abs(K[rk][d][i]) > 1.e-10) {
+
+            std::cerr << std::setprecision(17)
+                      << "RK4 BOUNDARY VELOCITY VIOLATION"
+                      << ", point = " << i
+                      << ", component = " << d
+                      << ", stage = " << rk
+                      << ", velocity = " << K[rk][d][i]
+                      << std::endl;
+          }
+
+          K[rk][d][i] = 0.;
+        }
+      }
+
+      continue;
+    }
 
     // Reducing dt cannot correct an invalid initial point.
     if(rk == 0) {

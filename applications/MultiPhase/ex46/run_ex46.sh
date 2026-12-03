@@ -26,8 +26,8 @@ AXISYMMETRIC=0
 # Grid configurations
 # ------------------------------------------------------------
 
-UNIFORM_LEVELS=(2)
-ADAPTIVE_LEVELS=(4 5 6 7)
+UNIFORM_LEVELS=(2 3 4 5)
+ADAPTIVE_LEVELS=(4)
 LEVEL_OFFSET_PSI=0
 LEVEL_OFFSET=2
 
@@ -211,7 +211,7 @@ EOF_OPTIONS
 -level-${i}fieldsplit_0_ksp_type preonly
 -level-${i}fieldsplit_0_pc_type ${MULTIGRID_TYPE}
 -level-${i}fieldsplit_0_mg_levels_ksp_type chebyshev
--level-${i}fieldsplit_0_mg_levels_ksp_max_it 4
+-level-${i}fieldsplit_0_mg_levels_ksp_max_it 2
 -level-${i}fieldsplit_0_mg_levels_pc_type jacobi
 
 # ------------------------------------------------------------
@@ -221,7 +221,7 @@ EOF_OPTIONS
 -level-${i}fieldsplit_1_ksp_type preonly
 -level-${i}fieldsplit_1_pc_type ${MULTIGRID_TYPE}
 -level-${i}fieldsplit_1_mg_levels_ksp_type chebyshev
--level-${i}fieldsplit_1_mg_levels_ksp_max_it 4
+-level-${i}fieldsplit_1_mg_levels_ksp_max_it 2
 -level-${i}fieldsplit_1_mg_levels_pc_type jacobi
 
 EOF_OPTIONS
@@ -343,7 +343,8 @@ for uniform_levels in "${UNIFORM_LEVELS[@]}"; do
         --axisymmetric "${AXISYMMETRIC}" \
         --nprint "${NPRINT}" \
         --nreinit "${NREINIT}" \
-        --reinit-method "${REINIT_METHOD}" 
+        --reinit-method "${REINIT_METHOD}" \
+        --cut-detection boundary
 
       echo
 

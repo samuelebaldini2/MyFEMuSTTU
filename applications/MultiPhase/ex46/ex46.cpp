@@ -320,6 +320,28 @@ int main(int argc, char **argv) {
     return dirichlet;
   };
 
+  auto RKFace = [](const BoundaryCondition& bc) {
+
+    if(bc.type == BoundaryType::WALL ||
+      (bc.type == BoundaryType::DIRICHLET_S &&
+        bc.value == 0.))
+      return RK4FaceType::Wall;
+
+    if(bc.type == BoundaryType::SLIP)
+      return RK4FaceType::Slip;
+
+    return RK4FaceType::Open;
+  };
+
+  rk4MinFace.clear();
+  rk4MaxFace.clear();
+
+  for(const auto& bc : cfg.boundary.min)
+    rk4MinFace.push_back(RKFace(bc));
+
+  for(const auto& bc : cfg.boundary.max)
+    rk4MaxFace.push_back(RKFace(bc));
+
   const double period = cfg.period;
   static double dt = 0.0;
 
@@ -1916,35 +1938,35 @@ void AssembleMultiphase(MultiLevelProblem& ml_prob2) {
 
                 Res[I * nDofsV + i] -= physicalSurfaceForce;
 
-                // double stabSF = 0.0;
+                double stabSF = 0.0;
 
-                // if(tangentialSurfaceWeights) {
-                //   for(unsigned a = 0; a < surfaceTangentSize; ++a) {
-                //     double increment = 0.;
-                //     for(unsigned j = 0; j < nDofsV; ++j) increment += (cnew*solV[I][j]-cold*solVOld[I][j])*surfaceTangent[j*surfaceTangentSize+a];
-                //     stabSF += increment*surfaceTangent[i*surfaceTangentSize+a];
-                //   }
-                // }
-                // else {
-                //   for (unsigned a = 0; a < dim; ++a) {
+                if(tangentialSurfaceWeights) {
+                  for(unsigned a = 0; a < surfaceTangentSize; ++a) {
+                    double increment = 0.;
+                    for(unsigned j = 0; j < nDofsV; ++j) increment += (cnew*solV[I][j]-cold*solVOld[I][j])*surfaceTangent[j*surfaceTangentSize+a];
+                    stabSF += increment*surfaceTangent[i*surfaceTangentSize+a];
+                  }
+                }
+                else {
+                  for (unsigned a = 0; a < dim; ++a) {
 
-                //     double gradDeltaU_tg = 0.0;
-                //     double gradPhi_tg    = 0.0;
+                    double gradDeltaU_tg = 0.0;
+                    double gradPhi_tg    = 0.0;
 
-                //     for (unsigned b = 0; b < dim; ++b) {
+                    for (unsigned b = 0; b < dim; ++b) {
 
-                //       gradDeltaU_tg += P[a][b] * (cnew * gradSolV_gss[I][b] - cold * gradSolVOld_gss[I][b]);
-                //       gradPhi_tg += P[a][b] * phiV_x[i * dim + b];
+                      gradDeltaU_tg += P[a][b] * (cnew * gradSolV_gss[I][b] - cold * gradSolVOld_gss[I][b]);
+                      gradPhi_tg += P[a][b] * phiV_x[i * dim + b];
 
-                //     }
-                //     stabSF += gradDeltaU_tg * gradPhi_tg;
-                //   }
-                // }
-                // if(axisymmetric && I == 0) {
-                //   stabSF += (cnew * solV_gss[0] - cold * solVOld_gss[0]) * phiV[i] / (r * r);
-                // }
+                    }
+                    stabSF += gradDeltaU_tg * gradPhi_tg;
+                  }
+                }
+                if(axisymmetric && I == 0) {
+                  stabSF += (cnew * solV_gss[0] - cold * solVOld_gss[0]) * phiV[i] / (r * r);
+                }
 
-                // Res[I * nDofsV + i] += -cnew * sigma * dt * stabSF * surfaceWeight * axisWeight;
+                Res[I * nDofsV + i] += -cnew * sigma * dt * stabSF * surfaceWeight * axisWeight;
               }
             }
           } // end phiV_i loop
@@ -2008,7 +2030,7 @@ void AssembleMultiphase(MultiLevelProblem& ml_prob2) {
                 double tangentialGradDot = 0.;
                 if(tangentialSurfaceWeights) for(unsigned a = 0; a < surfaceTangentSize; ++a) tangentialGradDot += surfaceTangent[i*surfaceTangentSize+a]*surfaceTangent[j*surfaceTangentSize+a];
                 else tangentialGradDot = gradPhi_dot_gradPhi-normalDotGradPhi[i]*normalDotGradPhi[j];
-                // diagonalContribution += surfaceTensionCoefficient * tangentialGradDot;
+                diagonalContribution += surfaceTensionCoefficient * tangentialGradDot;
               }
 
               for(unsigned I = 0; I < dim; I++) { //row velocity blocks or dimension
@@ -2017,9 +2039,9 @@ void AssembleMultiphase(MultiLevelProblem& ml_prob2) {
 
                 Jac[ VIrow + VIcolumn] += diagonalContribution; //diagonal
 
-                // if(axisymmetric && cut == 1 && I == 0) {
-                //   Jac[VIrow + VIcolumn] += surfaceTensionCoefficient * phiProduct / (r * r);
-                // }
+                if(axisymmetric && cut == 1 && I == 0) {
+                  Jac[VIrow + VIcolumn] += surfaceTensionCoefficient * phiProduct / (r * r);
+                }
 
                 if(axisymmetric && I == 0) {
                   Jac[VIrow + VIcolumn] += 2. * cnew * mu * phiV[i] * phiV[j] * weight / r;

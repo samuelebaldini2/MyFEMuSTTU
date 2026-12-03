@@ -300,6 +300,20 @@ int main(int argc, char **argv) {
     return dirichlet;
   };
 
+  // RK characteristics use the same impermeable faces as the PDE.
+  // A stationary wall also fixes the tangential velocity; open faces
+  // (including nonzero Dirichlet/inflow) are deliberately not pinned.
+  RK4BoundaryConstraints rkBoundary;
+  auto RKFace = [](const BoundaryCondition& bc) {
+    if(bc.type == BoundaryType::WALL ||
+       (bc.type == BoundaryType::DIRICHLET_S && bc.value == 0.))
+      return RK4FaceType::Wall;
+    if(bc.type == BoundaryType::SLIP) return RK4FaceType::Slip;
+    return RK4FaceType::Open;
+  };
+  for(const auto& bc : cfg.boundary.min) rkBoundary.min.push_back(RKFace(bc));
+  for(const auto& bc : cfg.boundary.max) rkBoundary.max.push_back(RKFace(bc));
+
   const double period = cfg.period;
   static double dt = 0.0;
 
@@ -919,7 +933,7 @@ int main(int argc, char **argv) {
         // if (t == 1)
         //   WritePointsVTK("./output/points.0.vtk", X0);
 
-        RungeKutta4(X0, *mlsol0, bbox, x_min, x_max, vName, levelC, dt); // move the interface points forward in time using the velocity mls0(lC)
+        RungeKutta4(X0, *mlsol0, bbox, x_min, x_max, vName, levelC, dt, rkBoundary); // move the interface points forward in time using the velocity mls0(lC)
 
         // if (t % 1 == 0)
         //   WritePointsVTK("./output/points." + std::to_string(t / 1) + ".vtk", X0);
@@ -951,17 +965,17 @@ int main(int argc, char **argv) {
         mlsol1->AttachSetBoundaryConditionFunction(SetBoundaryCondition);
         mlsol1->GenerateBdc("All");
 
-        ProjectSolution(*mlsol0, *mlsol1, bbox, x_min, x_max, {psiName}, levelF, levelF, vName, levelC, zero_bd, -dt, time, period);
+        ProjectSolution(*mlsol0, *mlsol1, bbox, x_min, x_max, {psiName}, levelF, levelF, vName, levelC, zero_bd, -dt, time, period, rkBoundary);
         ProjectSolution(*mlsol0, *mlsol1, bbox, x_min, x_max, vName, levelC, levelC);
         ProjectSolution(*mlsol0, *mlsol1, bbox, x_min, x_max, pName, levelC, levelC);
 
         UpdateColorFunction(*mlsol1, psiName, cName);
         if(levelC < levelF) RestrictPWDCField(*mlsol1, cName, levelC, levelF);
 
-        // Remove pressure-unsupported interfaces from the transported level set.
-        // A rejected geometric update leaves Psi and C unchanged; the existing
-        // pressure-only safeguard remains active during the next NS assembly.
-        RemoveUnsupportedLevelSetInterfaces(*mlsol1, psiName, cName, levelC, levelF, hC);
+        // Diagnostic run: do not remove newly generated level-set interfaces.
+        // Observe the transport/reinitialization result rather than masking
+        // the origin of phase generation. The pressure-only safeguard is unchanged.
+        // RemoveUnsupportedLevelSetInterfaces(*mlsol1, psiName, cName, levelC, levelF, hC);
 
         for(unsigned i = 0; i < cfw.size(); i++) cfw[i]->ClearMap();
         if(cutFemIntegration == CutFemIntegration::Quadratic) {

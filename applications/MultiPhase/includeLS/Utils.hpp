@@ -87,6 +87,25 @@ void InitializeSurfaceQuadrature(Mesh& mesh) {
   surfaceFem.reset(new Fem(2U*surfaceMomentOrder,mesh.GetDimension()));
 }
 
+enum class RK4FaceType { Open, Slip, Wall };
+
+struct RK4BoundaryConstraints {
+  std::vector<RK4FaceType> min, max;
+};
+
+struct RK4Diagnostics {
+  unsigned long long outside = 0, lookup = 0, nonfinite = 0;
+  unsigned long long initialLookup = 0, finalOutside = 0, finalLookup = 0;
+  unsigned long long boundarySamples = 0;
+  double maxNormal = 0., maxWall = 0.;
+};
+
+struct RK4BoundaryState {
+  // side[d][p] = -1 (lower face), +1 (upper face), 0 (unconstrained).
+  std::vector<std::vector<int>> side;
+  std::vector<bool> wall;
+};
+
 void RungeKutta4(std::vector<MyVector<double>> &X,
                  MultiLevelSolution & mlSol,
                  BBoxToIel & bbox,
@@ -94,7 +113,8 @@ void RungeKutta4(std::vector<MyVector<double>> &X,
                  const std::vector<double> x_max,
                  const std::vector<std::string> &velName,
                  const unsigned vlevel,
-                 const double dt);
+                 const double dt,
+                 const RK4BoundaryConstraints& boundary = RK4BoundaryConstraints());
 
 // Rejected characteristics are retried collectively over two half intervals.
 void rkStep(MultiLevelSolution& mlSol,
@@ -109,7 +129,9 @@ void rkStep(MultiLevelSolution& mlSol,
             const double dt,
             const double c,
             const std::vector<double>& a,
-            std::vector<bool>& failed);
+            std::vector<bool>& failed,
+            const RK4BoundaryState& boundary,
+            RK4Diagnostics& diagnostics);
 
 void InterpolateSolution(LevelMarkers &l0,
                          MultiLevelSolution &mlSol0,
@@ -132,7 +154,8 @@ void ProjectSolution(MultiLevelSolution &mlSol0 /* target */, MultiLevelSolution
                      const Boundary& bd_inflow = Boundary(),
                      const double dt = 0.,
                      const double time = 0.,
-                     const double period = 0.);
+                     const double period = 0.,
+                     const RK4BoundaryConstraints& rkBoundary = RK4BoundaryConstraints());
 
 std::unique_ptr<NumericVector> ComputePressureGPAnchoredElements(
   MultiLevelSolution& mlSol,
@@ -1552,7 +1575,8 @@ void ProjectSolution(MultiLevelSolution & mlSol0 /* marker receive */,
                      const Boundary & bd,
                      const double dt,
                      const double time,
-                     const double period) {
+                     const double period,
+                     const RK4BoundaryConstraints& rkBoundary) {
 
   assert(!solName.empty());
   const unsigned nFields = solName.size();
@@ -1590,7 +1614,7 @@ void ProjectSolution(MultiLevelSolution & mlSol0 /* marker receive */,
     }
   }
 
-  if(fabs(dt) > 1.0e-10) RungeKutta4(X1, mlSol0, bbox, x_min, x_max, vName, vLevel, dt);
+  if(fabs(dt) > 1.0e-10) RungeKutta4(X1, mlSol0, bbox, x_min, x_max, vName, vLevel, dt, rkBoundary);
 
   LevelMarkers l0;
   double useSol = 1.; // rather than solOld = 0.
@@ -1645,13 +1669,60 @@ inline bool CheckPointBoundingBox(
   return true;
 }
 
+// Identify the constrained faces at the start of each characteristic step.
+// Rejected substeps restart from the same point, so the face constraints
+// are preserved under recursive bisection.
+inline RK4BoundaryState GetRK4BoundaryState(
+    std::vector<MyVector<double>>& X,
+    const std::vector<double>& x_min, const std::vector<double>& x_max,
+    const RK4BoundaryConstraints& boundary) {
+  const unsigned dim = X.size(), first = X[0].begin(), last = X[0].end();
+  RK4BoundaryState state;
+  state.side.assign(dim, std::vector<int>(last - first, 0));
+  state.wall.assign(last - first, false);
+  const double tol = 1.e-12;
+  for(unsigned i = first; i < last; ++i) {
+    const unsigned p = i - first;
+    for(unsigned d = 0; d < dim; ++d) {
+      RK4FaceType type = RK4FaceType::Open;
+      if(d < boundary.min.size() && boundary.min[d] != RK4FaceType::Open
+          && std::abs(X[d][i] - x_min[d]) <= tol) {
+        type = boundary.min[d];
+        state.side[d][p] = -1;
+        X[d][i] = x_min[d];
+      }
+      else if(d < boundary.max.size() && boundary.max[d] != RK4FaceType::Open
+          && std::abs(X[d][i] - x_max[d]) <= tol) {
+        type = boundary.max[d];
+        state.side[d][p] = 1;
+        X[d][i] = x_max[d];
+      }
+      if(type == RK4FaceType::Wall) state.wall[p] = true;
+    }
+  }
+  return state;
+}
+
+inline void EnforceRK4BoundaryPosition(
+    std::vector<MyVector<double>>& X, const unsigned i, const unsigned p,
+    const std::vector<MyVector<double>>& Xold,
+    const std::vector<double>& x_min, const std::vector<double>& x_max,
+    const RK4BoundaryState& boundary) {
+  for(unsigned d = 0; d < X.size(); ++d) {
+    if(boundary.wall[p]) X[d][i] = Xold[d][i];
+    if(boundary.side[d][p] < 0) X[d][i] = x_min[d];
+    if(boundary.side[d][p] > 0) X[d][i] = x_max[d];
+  }
+}
+
 void rkStep(MultiLevelSolution& mlSol, BBoxToIel& bbox,
             const std::vector<double>& x_min, const std::vector<double>& x_max,
             const std::vector<MyVector<double>>& X,
             std::vector<std::vector<MyVector<double>>>& K,
             const unsigned rk, const std::vector<std::string>& velName,
             const unsigned vLevel, const double dt, const double c,
-            const std::vector<double>& a, std::vector<bool>& failed) {
+            const std::vector<double>& a, std::vector<bool>& failed,
+            const RK4BoundaryState& boundary, RK4Diagnostics& diagnostics) {
   const unsigned dim = X.size();
   const unsigned first = X[0].begin(), last = X[0].end();
   assert(dim == velName.size() && a.size() == rk && K.size() == rk);
@@ -1664,9 +1735,12 @@ void rkStep(MultiLevelSolution& mlSol, BBoxToIel& bbox,
     for(unsigned d = 0; d < dim; ++d)
       for(unsigned j = 0; j < rk; ++j)
         Xk[d][i] += dt * a[j] * K[j][d][i];
+    EnforceRK4BoundaryPosition(Xk, i, p, X, x_min, x_max, boundary);
     if(!CheckPointBoundingBox(Xk, i, x_min, x_max)) {
+      ++diagnostics.outside;
       failed[p] = true;
-      // Never pass invalid/nonfinite coordinates to the inverse mapper.
+      // An invalid input coordinate is not a time-step convergence failure.
+      // Never pass invalid/nonfinite initial coordinates to the inverse mapper.
       if(rk == 0) {
         std::cerr << "RK4: invalid initial coordinates, point = " << i << std::endl;
         MPI_Abort(MPI_COMM_WORLD, 1);
@@ -1683,18 +1757,37 @@ void rkStep(MultiLevelSolution& mlSol, BBoxToIel& bbox,
 
   for(unsigned i = first; i < last; ++i) {
     const unsigned p = i - first;
-    if(!inside[p]) failed[p] = true;
-    for(unsigned d = 0; d < dim; ++d)
-      if(!std::isfinite(K[rk][d][i])) failed[p] = true;
-    if(!failed[p]) continue;
-    if(rk == 0) {
-      std::cerr << std::setprecision(17) << "RK4: invalid initial point, point = " << i;
-      for(unsigned d = 0; d < dim; ++d) std::cerr << ", x[" << d << "] = " << X[d][i];
-      std::cerr << std::endl;
-      MPI_Abort(MPI_COMM_WORLD, 1);
+    if(!failed[p]) {
+      if(!inside[p]) {
+        ++diagnostics.lookup;
+        failed[p] = true;
+      }
+      for(unsigned d = 0; d < dim; ++d)
+        if(!std::isfinite(K[rk][d][i])) {
+          ++diagnostics.nonfinite;
+          failed[p] = true;
+        }
+      if(failed[p] && rk == 0) ++diagnostics.initialLookup;
     }
-    // These velocities are placeholders only; the rejected step is discarded.
-    for(unsigned d = 0; d < dim; ++d) K[rk][d][i] = 0.;
+    if(failed[p]) {
+      // These velocities are placeholders only; the rejected step is discarded.
+      for(unsigned d = 0; d < dim; ++d) K[rk][d][i] = 0.;
+      continue;
+    }
+    // Record the unmodified velocity first: this diagnoses a failure of
+    // the interpolated PDE velocity to satisfy its boundary conditions.
+    // Slip/symmetry faces constrain only the normal component; a stationary
+    // no-slip wall constrains every component, including at corners.
+    for(unsigned d = 0; d < dim; ++d) {
+      const double velocity = K[rk][d][i];
+      if(boundary.side[d][p] != 0) {
+        ++diagnostics.boundarySamples;
+        diagnostics.maxNormal = std::max(diagnostics.maxNormal, std::abs(velocity));
+      }
+      if(boundary.wall[p])
+        diagnostics.maxWall = std::max(diagnostics.maxWall, std::abs(velocity));
+      if(boundary.wall[p] || boundary.side[d][p] != 0) K[rk][d][i] = 0.;
+    }
   }
 }
 
@@ -1702,24 +1795,35 @@ void TryRungeKutta4(std::vector<MyVector<double>>& X,
                     MultiLevelSolution& mlSol, BBoxToIel& bbox,
                     const std::vector<double>& x_min, const std::vector<double>& x_max,
                     const std::vector<std::string>& velName, const unsigned vLevel,
-                    const double dt, std::vector<bool>& failed) {
+                    const double dt, std::vector<bool>& failed,
+                    std::vector<bool>& failedAtStart,
+                    const RK4BoundaryConstraints& constraints,
+                    RK4Diagnostics& diagnostics) {
   const unsigned dim = X.size();
   const unsigned first = X[0].begin(), last = X[0].end();
   failed.assign(last - first, false);
   // Preserve the existing frozen-in-time velocity convention.
   const std::vector<std::vector<double>> a = {{}, {0.5}, {0., 0.5}, {0., 0., 1.}};
   const double b[4] = {1. / 6., 1. / 3., 1. / 3., 1. / 6.};
+  const auto boundary = GetRK4BoundaryState(X, x_min, x_max, constraints);
   const auto Xold = X;
   std::vector<std::vector<MyVector<double>>> K;
-  for(unsigned rk = 0; rk < 4; ++rk)
-    rkStep(mlSol, bbox, x_min, x_max, Xold, K, rk, velName, vLevel, dt, 1., a[rk], failed);
+  for(unsigned rk = 0; rk < 4; ++rk) {
+    rkStep(mlSol, bbox, x_min, x_max, Xold, K, rk, velName, vLevel, dt, 1., a[rk],
+           failed, boundary, diagnostics);
+    if(rk == 0) failedAtStart = failed;
+  }
 
   for(unsigned i = first; i < last; ++i) {
     const unsigned p = i - first;
     if(!failed[p]) {
       for(unsigned d = 0; d < dim; ++d)
         for(unsigned rk = 0; rk < 4; ++rk) X[d][i] += dt * b[rk] * K[rk][d][i];
-      if(!CheckPointBoundingBox(X, i, x_min, x_max)) failed[p] = true;
+      EnforceRK4BoundaryPosition(X, i, p, Xold, x_min, x_max, boundary);
+      if(!CheckPointBoundingBox(X, i, x_min, x_max)) {
+        ++diagnostics.finalOutside;
+        failed[p] = true;
+      }
     }
     if(failed[p])
       for(unsigned d = 0; d < dim; ++d) X[d][i] = Xold[d][i];
@@ -1731,29 +1835,40 @@ void TryRungeKutta4(std::vector<MyVector<double>>& X,
   assert(inside.size() == failed.size());
   for(unsigned i = first; i < last; ++i) {
     const unsigned p = i - first;
-    if(!inside[p]) failed[p] = true;
+    if(!failed[p] && !inside[p]) {
+      ++diagnostics.finalLookup;
+      failed[p] = true;
+    }
     if(failed[p])
       for(unsigned d = 0; d < dim; ++d) X[d][i] = Xold[d][i];
   }
 }
 
-void RungeKutta4Adaptive(std::vector<MyVector<double>>& X,
+// The returned mask identifies characteristics for which the whole interval
+// could not be advanced. Such points retain their coordinates at the start
+// of that interval, including when either of two recursive half-steps fails.
+std::vector<bool> RungeKutta4Adaptive(std::vector<MyVector<double>>& X,
                          MultiLevelSolution& mlSol, BBoxToIel& bbox,
                          const std::vector<double>& x_min, const std::vector<double>& x_max,
                          const std::vector<std::string>& velName, const unsigned vLevel,
-                         const double dt, const unsigned depth = 0) {
-  const unsigned maxDepth = 10;
-  std::vector<bool> failed;
-  TryRungeKutta4(X, mlSol, bbox, x_min, x_max, velName, vLevel, dt, failed);
+                         const double dt, const RK4BoundaryConstraints& boundary,
+                         RK4Diagnostics& diagnostics, const unsigned depth = 0) {
+  const unsigned maxDepth = 16;
+  std::vector<bool> failed, failedAtStart;
+  TryRungeKutta4(X, mlSol, bbox, x_min, x_max, velName, vLevel, dt,
+                 failed, failedAtStart, boundary, diagnostics);
+  std::vector<bool> unresolved = failedAtStart;
   std::vector<unsigned> ids;
   const unsigned first = X[0].begin();
+  // A failure of the velocity lookup at the original point cannot be
+  // resolved by reducing dt, so do not recursively retry such a point.
   for(unsigned i = first; i < X[0].end(); ++i)
-    if(failed[i - first]) ids.push_back(i);
+    if(failed[i - first] && !failedAtStart[i - first]) ids.push_back(i);
 
   const unsigned localFailed = ids.size();
   unsigned globalFailed = 0;
   MPI_Allreduce(&localFailed, &globalFailed, 1, MPI_UNSIGNED, MPI_SUM, MPI_COMM_WORLD);
-  if(globalFailed == 0) return;
+  if(globalFailed == 0) return unresolved;
 
   int rank;
   MPI_Comm_rank(MPI_COMM_WORLD, &rank);
@@ -1761,13 +1876,10 @@ void RungeKutta4Adaptive(std::vector<MyVector<double>>& X,
     std::cout << "RK4 substepping: failed points = " << globalFailed
               << ", depth = " << depth << ", dt = " << dt << std::endl;
   if(depth >= maxDepth) {
-    for(const unsigned i : ids) {
-      std::cerr << std::setprecision(17) << "RK4 FAILURE: rank = " << rank
-                << ", point = " << i << ", dt = " << dt;
-      for(unsigned d = 0; d < X.size(); ++d) std::cerr << ", x[" << d << "] = " << X[d][i];
-      std::cerr << std::endl;
-    }
-    MPI_Abort(MPI_COMM_WORLD, 1);
+    // TryRungeKutta4 has already restored these points. Return the mask
+    // instead of aborting, so callers can roll back the full characteristic.
+    for(const unsigned i : ids) unresolved[i - first] = true;
+    return unresolved;
   }
 
   // Every rank participates, including ranks with an empty local subset.
@@ -1777,19 +1889,74 @@ void RungeKutta4Adaptive(std::vector<MyVector<double>>& X,
     for(unsigned j = 0; j < localFailed; ++j) local[j] = X[d][ids[j]];
     subset[d].buildFromLocal(local);
   }
-  RungeKutta4Adaptive(subset, mlSol, bbox, x_min, x_max, velName, vLevel, 0.5 * dt, depth + 1);
-  RungeKutta4Adaptive(subset, mlSol, bbox, x_min, x_max, velName, vLevel, 0.5 * dt, depth + 1);
-  for(unsigned d = 0; d < X.size(); ++d)
-    for(unsigned j = 0; j < localFailed; ++j)
-      X[d][ids[j]] = subset[d][subset[d].begin() + j];
+  const auto failedFirst = RungeKutta4Adaptive(subset, mlSol, bbox, x_min, x_max, velName, vLevel,
+                                             0.5 * dt, boundary, diagnostics, depth + 1);
+  // Advance the second half only for points whose first half succeeded.
+  // Repack collectively to preserve MPI participation.
+  std::vector<unsigned> secondIds;
+  for(unsigned j = 0; j < localFailed; ++j) {
+    if(failedFirst[j]) unresolved[ids[j] - first] = true;
+    else secondIds.push_back(j);
+  }
+  const unsigned localSecond = secondIds.size();
+  unsigned globalSecond = 0;
+  MPI_Allreduce(&localSecond, &globalSecond, 1, MPI_UNSIGNED, MPI_SUM, MPI_COMM_WORLD);
+  if(globalSecond == 0) return unresolved;
+  std::vector<MyVector<double>> second(X.size());
+  for(unsigned d = 0; d < X.size(); ++d) {
+    std::vector<double> local(localSecond);
+    for(unsigned j = 0; j < localSecond; ++j)
+      local[j] = subset[d][subset[d].begin() + secondIds[j]];
+    second[d].buildFromLocal(local);
+  }
+  const auto failedSecond = RungeKutta4Adaptive(second, mlSol, bbox, x_min, x_max, velName, vLevel,
+                                              0.5 * dt, boundary, diagnostics, depth + 1);
+  for(unsigned j = 0; j < localSecond; ++j) {
+    const unsigned i = ids[secondIds[j]];
+    if(failedSecond[j]) unresolved[i - first] = true;
+    else for(unsigned d = 0; d < X.size(); ++d)
+      X[d][i] = second[d][second[d].begin() + j];
+  }
+  return unresolved;
 }
 
 void RungeKutta4(std::vector<MyVector<double>>& X,
                  MultiLevelSolution& mlSol, BBoxToIel& bbox,
                  const std::vector<double> x_min, const std::vector<double> x_max,
                  const std::vector<std::string>& velName, const unsigned vLevel,
-                 const double dt) {
-  RungeKutta4Adaptive(X, mlSol, bbox, x_min, x_max, velName, vLevel, dt);
+                 const double dt, const RK4BoundaryConstraints& boundary) {
+  RK4Diagnostics diagnostics;
+  const auto unresolved = RungeKutta4Adaptive(X, mlSol, bbox, x_min, x_max, velName, vLevel,
+                                            dt, boundary, diagnostics);
+  int rank;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  unsigned long long localUnresolved = 0;
+  for(unsigned i = X[0].begin(); i < X[0].end(); ++i) {
+    if(!unresolved[i - X[0].begin()]) continue;
+    ++localUnresolved;
+    std::cerr << std::setprecision(17) << "RK4 UNRESOLVED: retaining initial point, rank = "
+              << rank << ", point = " << i << ", dt = " << dt;
+    for(unsigned d = 0; d < X.size(); ++d) std::cerr << ", x[" << d << "] = " << X[d][i];
+    std::cerr << std::endl;
+  }
+  const unsigned long long local[8] = {
+    localUnresolved, diagnostics.outside, diagnostics.lookup, diagnostics.nonfinite,
+    diagnostics.initialLookup, diagnostics.finalOutside, diagnostics.finalLookup,
+    diagnostics.boundarySamples};
+  unsigned long long global[8] = {};
+  MPI_Allreduce(local, global, 8, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+  const double localMax[2] = {diagnostics.maxNormal, diagnostics.maxWall};
+  double globalMax[2] = {};
+  MPI_Allreduce(localMax, globalMax, 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+  if(rank == 0)
+    std::cout << "RK4 diagnostics: dt = " << dt << ", unresolved = " << global[0]
+              << ", stage outside = " << global[1] << ", stage lookup = " << global[2]
+              << ", nonfinite velocity components = " << global[3]
+              << ", initial lookup/velocity failures = " << global[4]
+              << ", final outside = " << global[5] << ", final lookup = " << global[6]
+              << ", constrained normal samples = " << global[7]
+              << ", max raw boundary normal velocity = " << globalMax[0]
+              << ", max raw no-slip velocity component = " << globalMax[1] << std::endl;
 }
 
 void InterpolateSolution(LevelMarkers & l0,

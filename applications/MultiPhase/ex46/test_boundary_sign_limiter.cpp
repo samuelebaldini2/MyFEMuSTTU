@@ -45,5 +45,37 @@ int main() {
   constraints = {a,b}; assert(ProjectInequalities(constraints,x)); assert(std::abs(x[0]-1) < 1.e-10L && std::abs(x[1]-1) < 1.e-10L);
   Inequality frozen; frozen.rhs = 1.; frozen.tolerance = 1.e-12L;
   constraints = {frozen}; assert(!ProjectInequalities(constraints,x));
+  // Local contact: negative source cells under a wall, with a cut cell only
+  // near one end. The remote face is protected even though the wall is mixed.
+  const PhaseBox left = {{{0.,0.,0.}},{{1.,1.,1.}},-1};
+  const PhaseBox middle = {{{1.,0.,0.}},{{2.,1.,1.}},0};
+  const PhaseBox right = {{{2.,0.,0.}},{{3.,1.,1.}},1};
+  const PhaseBoxTree tree({left,middle,right});
+  const PhaseBox f = {{{.2,.2,1.}},{{.4,.4,1.}},0};
+  const std::array<double,3> zero = {{0.,0.,0.}}, drift = {{.6,0.,0.}};
+  assert(tree.Phase(ContactHalo(f,3,.2,zero)) == -1);
+  assert(tree.Phase(ContactHalo(f,3,.2,drift)) == 0);
+  const PhaseBox contact = {{{1.1,.2,1.}},{{1.3,.4,1.}},0};
+  assert(tree.Phase(ContactHalo(contact,3,.2,zero)) == 0);
+  const PhaseBox positive = {{{2.4,.2,1.}},{{2.6,.4,1.}},0};
+  assert(tree.Phase(ContactHalo(positive,3,.2,zero)) == 1);
+  const PhaseBox missing = {{{4.,0.,0.}},{{5.,1.,1.}},0};
+  assert(tree.Phase(missing) == 0);
+  assert(PhaseBoxTree({}).Phase(f) == 0);
+  // Exercise the internal BVH nodes, comparing against direct overlap scans.
+  std::vector<PhaseBox> many;
+  for(unsigned i = 0; i < 100; ++i)
+    many.push_back({{{double(i),0.,0.}},{{double(i+1),1.,1.}},i < 40 ? -1 : i < 60 ? 0 : 1});
+  const PhaseBoxTree big(many);
+  for(unsigned i = 0; i < 1000; ++i) {
+    const double x0 = 50.*(dist(gen)+1.), x1 = x0+5.*(dist(gen)+1.);
+    PhaseBox q = {{{x0,0.,0.}},{{x1,1.,1.}},0};
+    int expected = 0; bool found = false;
+    for(const auto& c : many) if(Intersects(c,q)) {
+      if(!c.phase || (found && c.phase != expected)) { expected = 0; break; }
+      expected = c.phase; found = true;
+    }
+    assert(big.Phase(q) == expected);
+  }
   std::cout << "boundary sign core tests passed\n";
 }

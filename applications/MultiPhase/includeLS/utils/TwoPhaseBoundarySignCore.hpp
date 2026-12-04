@@ -52,6 +52,72 @@ inline std::vector<Row> TraceControlRows(const unsigned dim, const unsigned piec
   return rows;
 }
 
+// Axis-aligned physical boxes for Cartesian source cells and contact halos.
+struct PhaseBox {
+  std::array<double,3> lo, hi;
+  int phase;
+};
+
+inline bool Intersects(const PhaseBox& a, const PhaseBox& b) {
+  for(unsigned d = 0; d < 3; ++d) if(a.hi[d] < b.lo[d] || b.hi[d] < a.lo[d]) return false;
+  return true;
+}
+
+inline PhaseBox ContactHalo(PhaseBox face, const unsigned dim, const double h,
+                           const std::array<double,3>& displacement) {
+  for(unsigned d = 0; d < dim; ++d) {
+    face.lo[d] -= h+displacement[d];
+    face.hi[d] += h+displacement[d];
+  }
+  return face;
+}
+
+// Bounding-volume hierarchy: a query returns a sign only if every overlapping
+// source cell has the same certified phase. A cut/unresolved cell releases it.
+class PhaseBoxTree {
+  struct Node { PhaseBox box; size_t first, last, left, right; };
+  std::vector<PhaseBox> cells;
+  std::vector<Node> nodes;
+  size_t Build(size_t first, size_t last) {
+    PhaseBox box = cells[first];
+    for(size_t i = first+1; i < last; ++i) for(unsigned d = 0; d < 3; ++d) {
+      box.lo[d] = std::min(box.lo[d],cells[i].lo[d]);
+      box.hi[d] = std::max(box.hi[d],cells[i].hi[d]);
+    }
+    const size_t id = nodes.size();
+    nodes.push_back({box,first,last,0,0});
+    if(last-first > 8) {
+      unsigned axis = 0;
+      for(unsigned d = 1; d < 3; ++d) if(box.hi[d]-box.lo[d] > box.hi[axis]-box.lo[axis]) axis = d;
+      const size_t mid = first+(last-first)/2;
+      std::nth_element(cells.begin()+first,cells.begin()+mid,cells.begin()+last,
+        [axis](const PhaseBox& a,const PhaseBox& b) { return a.lo[axis]+a.hi[axis] < b.lo[axis]+b.hi[axis]; });
+      const size_t left = Build(first,mid), right = Build(mid,last);
+      nodes[id].left = left; nodes[id].right = right;
+    }
+    return id;
+  }
+  bool Query(size_t id,const PhaseBox& box,int& sign) const {
+    const auto& n = nodes[id];
+    if(!Intersects(n.box,box)) return true;
+    if(n.left) return Query(n.left,box,sign) && Query(n.right,box,sign);
+    for(size_t i = n.first; i < n.last; ++i) if(Intersects(cells[i],box)) {
+      const int s = cells[i].phase;
+      if(!s || (sign && s != sign)) return false;
+      sign = s;
+    }
+    return true;
+  }
+public:
+  explicit PhaseBoxTree(std::vector<PhaseBox> source): cells(std::move(source)) {
+    if(!cells.empty()) Build(0,cells.size());
+  }
+  int Phase(const PhaseBox& box) const {
+    int sign = 0;
+    return !nodes.empty() && Query(0,box,sign) ? sign : 0;
+  }
+};
+
 struct Inequality {
   SparseRow row;
   Scalar rhs = 0, tolerance = 0, norm2 = 0, dual = 0;

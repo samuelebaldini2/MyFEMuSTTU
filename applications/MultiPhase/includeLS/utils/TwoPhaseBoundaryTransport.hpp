@@ -22,6 +22,7 @@ namespace boundary_transport {
 
 struct Face {
   unsigned element, side, wall, nd;
+  int protection; // local source-certified phase; zero means leave face unchanged
   unsigned dof[9];
   double value[9];
   double xyz[9][3];
@@ -138,7 +139,7 @@ inline WallStats Summarize(const std::vector<Face>& faces, const bool bounds) {
   return global;
 }
 
-inline std::array<int,6> ProtectedWalls(const WallStats& old, const unsigned dim) {
+inline std::array<int,6> PureSourceWallsForAudit(const WallStats& old, const unsigned dim) {
   std::array<int,6> sign = {};
   for(unsigned w = 0; w < 2*dim; ++w) if(Impermeable(w) && !old.count[w][1]) {
     if(old.count[w][0] && !old.count[w][2]) sign[w] = -1;
@@ -147,17 +148,11 @@ inline std::array<int,6> ProtectedWalls(const WallStats& old, const unsigned dim
   return sign;
 }
 
-inline unsigned long long Violations(const WallStats& stats, const std::array<int,6>& sign) {
-  unsigned long long n = 0;
-  for(unsigned w = 0; w < 6; ++w) if(sign[w]) n += stats.count[w][1]+stats.count[w][1-sign[w]];
-  return n;
-}
-
 inline void Report(const WallStats& stats, const std::array<int,6>& sign, const unsigned step, const char* stage, const unsigned dim) {
   int rank; MPI_Comm_rank(MPI_COMM_WORLD,&rank);
   if(rank) return;
   const auto flags = std::cout.flags(); const auto precision = std::cout.precision();
-  for(unsigned w = 0; w < 2*dim; ++w) std::cout << std::scientific << std::setprecision(10) << "BOUNDARY TRANSPORT AUDIT: step=" << step << ", stage=" << stage << ", wall=" << w << ", protected sign=" << sign[w] << ", negative=" << stats.count[w][0] << ", unresolved/cut=" << stats.count[w][1] << ", positive=" << stats.count[w][2] << ", Bernstein lower=" << stats.lower[w] << ", Bernstein upper=" << stats.upper[w] << std::endl;
+  for(unsigned w = 0; w < 2*dim; ++w) std::cout << std::scientific << std::setprecision(10) << "BOUNDARY TRANSPORT AUDIT: step=" << step << ", stage=" << stage << ", wall=" << w << ", old whole-wall sign (audit only)=" << sign[w] << ", negative=" << stats.count[w][0] << ", unresolved/cut=" << stats.count[w][1] << ", positive=" << stats.count[w][2] << ", Bernstein lower=" << stats.lower[w] << ", Bernstein upper=" << stats.upper[w] << std::endl;
   std::cout.flags(flags); std::cout.precision(precision);
 }
 
@@ -230,17 +225,185 @@ inline Scalar Lookup(const Correction& correction, const unsigned id) {
   const auto it = correction.find(id); return it == correction.end() ? 0.L : it->second;
 }
 
+inline PhaseBox FaceBox(const Face& f, const unsigned dim) {
+  PhaseBox box = {};
+  for(unsigned d = 0; d < dim; ++d) {
+    box.lo[d] = box.hi[d] = f.xyz[0][d];
+    for(unsigned i = 1; i < f.nd; ++i) {
+      box.lo[d] = std::min(box.lo[d],f.xyz[i][d]);
+      box.hi[d] = std::max(box.hi[d],f.xyz[i][d]);
+    }
+  }
+  return box;
+}
+
+inline double FaceSize(const PhaseBox& box, const unsigned dim) {
+  double h = 0.;
+  for(unsigned d = 0; d < dim; ++d) h = std::max(h,box.hi[d]-box.lo[d]);
+  return h;
+}
+
+// RK4 in TwoPhaseTransport.hpp uses a frozen velocity (c=1) and nonnegative
+// stage/final weights. On Cartesian Q1/Q2 elements the maximum 1D sum of
+// absolute Lagrange basis functions is 1 / 1.25 respectively. The tensor
+// product gives a conservative componentwise speed bound, including overshoot.
+inline bool DisplacementBound(MultiLevelSolution& source, const std::vector<std::string>& velocity,
+                              const unsigned level, const unsigned dim, const double dt,
+                              std::array<double,3>& displacement) {
+  displacement = {};
+  if(std::abs(dt) <= 1.e-10) return true;
+  if(velocity.size() != dim) return false;
+  double local[3] = {}, global[3] = {};
+  for(unsigned d = 0; d < dim; ++d) {
+    const unsigned type = source.GetSolutionType(velocity[d].c_str());
+    if(type != 0 && type != 2) return false; // no unverified bound for other FE spaces
+    const auto& u = *source.GetSolutionLevel(level)->_Sol[source.GetIndex(velocity[d].c_str())];
+    for(unsigned i = u.first_local_index(); i < u.last_local_index(); ++i) {
+      const double value = u(i);
+      if(!std::isfinite(value)) Fail("nonfinite source velocity");
+      local[d] = std::max(local[d],std::abs(value));
+    }
+    if(type == 2) local[d] *= std::pow(1.25,dim);
+  }
+  MPI_Allreduce(local,global,3,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
+  for(unsigned d = 0; d < dim; ++d) displacement[d] = std::abs(dt)*global[d];
+  return true;
+}
+
+// Collect only the old volume cells in a boundary strip. A face's expanded
+// box is queried against their complete Q2 volume polynomials, not nodal signs.
+inline std::vector<PhaseBox> SourceStrip(MultiLevelSolution& source, const std::string& name,
+    const unsigned level, const std::vector<double>& lo, const std::vector<double>& hi,
+    const double hmax, const std::array<double,3>& displacement) {
+  auto& mesh = *source.GetMultilevelMesh()->GetLevel(level);
+  const unsigned dim = mesh.GetDimension(), rank = mesh.processor_id();
+  const auto& psi = *source.GetSolutionLevel(level)->_Sol[source.GetIndex(name.c_str())];
+  const auto& xv = mesh._topology->_Sol;
+  std::vector<PhaseBox> local;
+  const unsigned corners = dim == 2 ? 4 : 8;
+  for(unsigned e = mesh._elementOffset[rank]; e < mesh._elementOffset[rank+1]; ++e) {
+    const auto geom = static_cast<GeomElType>(mesh.GetElementType(e));
+    if(geom != (dim == 2 ? QUAD : HEX)) Fail("local limiter requires Cartesian QUAD9 or HEX27");
+    PhaseBox box = {};
+    for(unsigned d = 0; d < dim; ++d) {
+      box.lo[d] = box.hi[d] = (*xv[d])(mesh.GetSolutionDof(0,e,2));
+      for(unsigned i = 1; i < corners; ++i) {
+        const double x = (*xv[d])(mesh.GetSolutionDof(i,e,2));
+        box.lo[d] = std::min(box.lo[d],x); box.hi[d] = std::max(box.hi[d],x);
+      }
+      const double tol = WallTolerance(lo,hi,d);
+      box.lo[d] -= tol; box.hi[d] += tol;
+    }
+    bool near = false;
+    for(unsigned d = 0; d < dim; ++d) {
+      const double width = hmax+displacement[d]+WallTolerance(lo,hi,d);
+      if((Impermeable(2*d) && box.lo[d] <= lo[d]+width) ||
+         (Impermeable(2*d+1) && box.hi[d] >= hi[d]-width)) near = true;
+    }
+    if(!near) continue;
+    std::vector<double> values(mesh.GetElementDofNumber(e,2));
+    for(unsigned i = 0; i < values.size(); ++i) {
+      values[i] = psi(mesh.GetSolutionDof(i,e,2));
+      if(!std::isfinite(values[i])) Fail("nonfinite source volume Psi");
+    }
+    box.phase = CutFemLevelSetData(geom,values,12,CutFemLevelSetData::Detection::Precise).GetPrecisePhase();
+    local.push_back(box);
+  }
+  auto global = Gather(local);
+  Broadcast(global);
+  return global;
+}
+
+// Independent departure-point checks, including a tensor grid of non-nodal
+// samples. All ranks participate, even if a rank has no suspicious faces.
+inline void VerifySuspiciousFaces(MultiLevelSolution& source, BBoxToIel& bbox,
+    std::vector<Face>& faces, const std::vector<unsigned>& suspicious,
+    const std::string& name, const unsigned level, const std::vector<std::string>& velocity,
+    const unsigned vLevel, const std::vector<double>& lo, const std::vector<double>& hi,
+    const double dt, const unsigned step) {
+  unsigned long long count = suspicious.size(), total = 0;
+  MPI_Allreduce(&count,&total,1,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
+  if(!total) return;
+  const unsigned dim = source.GetMultilevelMesh()->GetLevel(level)->GetDimension();
+  const unsigned pieces = 8;
+  std::vector<std::vector<double>> local(dim);
+  auto append = [&](const Face& f, const double a, const double b) {
+    // LINE3/QUAD9 Cartesian face: use the corner map, no Psi interpolation.
+    for(unsigned d = 0; d < dim; ++d) {
+      double x = (1.-a)*f.xyz[0][d]+a*f.xyz[1][d];
+      if(dim == 3) x = (1.-b)*x+b*((1.-a)*f.xyz[3][d]+a*f.xyz[2][d]);
+      if(d == f.wall/2) x = f.wall%2 ? hi[d] : lo[d];
+      // Clamp only floating-point roundoff in the Cartesian corner map.
+      if(x < lo[d] && lo[d]-x <= WallTolerance(lo,hi,d)) x = lo[d];
+      if(x > hi[d] && x-hi[d] <= WallTolerance(lo,hi,d)) x = hi[d];
+      local[d].push_back(x);
+    }
+  };
+  for(const unsigned j : suspicious) {
+    const auto& f = faces[j];
+    // First evaluate exact arrival nodes, then the denser grid.
+    for(unsigned i = 0; i < f.nd; ++i) for(unsigned d = 0; d < dim; ++d) local[d].push_back(f.xyz[i][d]);
+    for(unsigned a = 0; a <= pieces; ++a) for(unsigned b = 0; b <= (dim == 3 ? pieces : 0); ++b)
+      append(f,double(a)/pieces,double(b)/pieces);
+  }
+  std::vector<MyVector<double>> X(dim);
+  for(unsigned d = 0; d < dim; ++d) X[d].buildFromLocal(local[d]);
+  for(unsigned i = X[0].begin(); i < X[0].end(); ++i) if(!CheckPointBoundingBox(X,i,lo,hi)) Fail("local limiter sample outside box");
+  if(std::abs(dt) > 1.e-10) RungeKutta4(X,source,bbox,lo,hi,velocity,vLevel,dt);
+  LevelMarkers data; InterpolateSolution(data,source,bbox,X,{name},level,1.);
+  unsigned i = X[0].begin();
+  unsigned long long rejected = 0, nodalMismatch = 0;
+  double maxMismatch = 0.;
+  int rank; MPI_Comm_rank(MPI_COMM_WORLD,&rank);
+  for(const unsigned j : suspicious) {
+    auto& f = faces[j];
+    const unsigned normal = f.wall/2;
+    const double bound = f.wall%2 ? hi[normal] : lo[normal];
+    const unsigned n = f.nd+(pieces+1)*(dim == 3 ? pieces+1 : 1);
+    bool valid = true, mismatch = false;
+    double scale = std::numeric_limits<double>::min();
+    for(unsigned k = 0; k < f.nd; ++k) scale = std::max(scale,std::abs(f.value[k]));
+    for(unsigned k = 0; k < n; ++k,++i) {
+      if(!data.GetPointInsideDomain()[i-X[0].begin()] || !std::isfinite(data.GetFields()[0][i])) Fail("invalid independent local limiter interpolation");
+      if(std::abs(X[normal][i]-bound) > WallTolerance(lo,hi,normal)) Fail("local limiter sample departed impermeable wall");
+      const double v = data.GetFields()[0][i];
+      if(f.protection*v <= 1.e-12*scale) valid = false;
+      if(k < f.nd) {
+        const double err = std::abs(v-f.value[k]);
+        maxMismatch = std::max(maxMismatch,err);
+        if(err > 1.e-10*std::max(scale,std::abs(v))) mismatch = true;
+      }
+    }
+    if(mismatch) ++nodalMismatch;
+    // An uncertain or contradictory direct evaluation must not be overwritten.
+    if(!valid) {
+      ++rejected;
+      std::cerr << "BOUNDARY LOCAL SIGN RELEASE: step=" << step << ", rank=" << rank << ", element=" << f.element << ", face=" << f.side << ", wall=" << f.wall << ", direct samples contradict/approach zero relative to source certificate" << std::endl;
+      f.protection = 0;
+    }
+  }
+  unsigned long long in[2] = {rejected,nodalMismatch}, out[2] = {};
+  double globalMismatch = 0.;
+  MPI_Allreduce(in,out,2,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
+  MPI_Allreduce(&maxMismatch,&globalMismatch,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
+  if(!rank) std::cout << "BOUNDARY LOCAL TRANSPORT CHECK: step=" << step << ", suspicious=" << total << ", released=" << out[0] << ", nodal mismatch faces=" << out[1] << ", max nodal discrepancy=" << globalMismatch << std::endl;
+}
+
 // Called only on rank zero. All face polynomials share the same global DOF IDs.
 // Use the flattened FEMuS restriction (independent master -> hanging slave).
-inline std::vector<Update> Solve(const std::vector<Face>& faces, const std::vector<RestrictionEntry>& restriction, const std::array<int,6>& sign, const unsigned dim, const unsigned step) {
+inline bool Solve(const std::vector<Face>& faces, const std::vector<RestrictionEntry>& restriction, const unsigned dim, const unsigned step, std::vector<Update>& updates) {
   std::map<unsigned,double> raw, masterValue;
-  std::set<unsigned> eligible, fixed, hanging;
+  std::set<unsigned> eligible, fixed, hanging, seed;
   std::map<unsigned,SparseRow> expansion;
-  for(const auto& f : faces) for(unsigned i = 0; i < f.nd; ++i) {
+  for(const auto& f : faces) {
+    const bool suspect = f.protection && PrecisePhase(f) != f.protection;
+    for(unsigned i = 0; i < f.nd; ++i) {
     const unsigned id = f.dof[i];
     const auto p = raw.emplace(id,f.value[i]);
     if(!p.second && p.first->second != f.value[i]) Fail("inconsistent shared Psi DOF before limiting");
-    if(sign[f.wall]) eligible.insert(id); else fixed.insert(id);
+    if(suspect) seed.insert(id);
+    if(f.protection) eligible.insert(id); else fixed.insert(id);
+    }
   }
   for(const auto& r : restriction) {
     if(!std::isfinite(r.coefficient) || !std::isfinite(r.masterValue)) Fail("nonfinite AMR restriction data");
@@ -260,17 +423,26 @@ inline std::vector<Update> Solve(const std::vector<Face>& faces, const std::vect
   }
   std::set<unsigned> frozen;
   for(const unsigned id : fixed) for(const auto& a : expansion.at(id)) if(a.second != 0) frozen.insert(a.first);
-  auto freeMaster = [&](const unsigned id) { return eligible.count(id) && !frozen.count(id) && !hanging.count(id); };
+  std::set<unsigned> localMasters;
+  for(const unsigned id : seed) for(const auto& a : expansion.at(id))
+    if(a.second != 0 && eligible.count(a.first)) localMasters.insert(a.first);
+  auto freeMaster = [&](const unsigned id) { return localMasters.count(id) && !frozen.count(id) && !hanging.count(id); };
+  auto movableSlave = [&](const unsigned id) {
+    if(!hanging.count(id) || !eligible.count(id) || fixed.count(id)) return false;
+    if(seed.count(id)) return true;
+    for(const auto& a : expansion.at(id)) if(a.second != 0 && freeMaster(a.first)) return true;
+    return false;
+  };
 
-  // Enforce the absolute hanging-node relation on the protected trace. Mixed or
-  // open walls remain exactly as transported. Interior slaves receive only
+  // Enforce the absolute hanging-node relation only on the affected protected trace. Contact-enabled or
+  // open faces remain exactly as transported. Interior slaves receive only
   // homogeneous increments, so existing interior AMR defects are not repaired here.
   std::map<unsigned,Scalar> base;
-  double maxRawHangingError = 0., maxFixedHangingError = 0.;
+  double maxRawHangingError = 0.;
   for(const auto& p : raw) {
     const unsigned id = p.first;
     base[id] = p.second;
-    if(!eligible.count(id)) continue;
+    if(!movableSlave(id)) continue;
     const auto& row = expansion.at(id);
     if(!hanging.count(id) && row.size() == 1 && row.begin()->first == id) continue;
     Scalar value = 0, weight = 0;
@@ -282,8 +454,7 @@ inline std::vector<Update> Solve(const std::vector<Face>& faces, const std::vect
     }
     if(std::abs(weight-1.L) > 1.e-10L) Fail("incomplete wall AMR master expansion");
     maxRawHangingError = std::max(maxRawHangingError,static_cast<double>(std::abs(value-p.second)));
-    if(fixed.count(id)) maxFixedHangingError = std::max(maxFixedHangingError,static_cast<double>(std::abs(value-p.second)));
-    else base[id] = value;
+    base[id] = value;
   }
   const auto rows = TraceControlRows(dim-1,4);
   std::vector<bool> active(faces.size(),false);
@@ -300,7 +471,7 @@ inline std::vector<Update> Solve(const std::vector<Face>& faces, const std::vect
     }
     for(const auto& p : raw) if(hanging.count(p.first)) {
       const unsigned id = p.first;
-      if(!eligible.count(id) || fixed.count(id)) { final[id] = p.second; continue; }
+      if(!movableSlave(id)) { final[id] = p.second; continue; }
       Scalar v = 0;
       for(const auto& a : expansion.at(id)) {
         const auto master = final.find(a.first);
@@ -311,17 +482,17 @@ inline std::vector<Update> Solve(const std::vector<Face>& faces, const std::vect
     }
     unsigned bad = 0, added = 0;
     for(unsigned j = 0; j < faces.size(); ++j) {
-      Face f = faces[j]; if(!sign[f.wall]) continue;
+      Face f = faces[j]; if(!f.protection) continue;
       for(unsigned i = 0; i < f.nd; ++i) f.value[i] = final.at(f.dof[i]);
-      if(PrecisePhase(f) == sign[f.wall]) continue;
+      if(PrecisePhase(f) == f.protection) continue;
       ++bad; if(!active[j]) { active[j] = true; ++added; ++activeCount; }
     }
     if(!bad) { solved = true; break; }
-    if(!added) Fail("limited trace cannot be certified; original field not overwritten");
+    if(!added) return false;
     std::vector<Inequality> constraints;
     for(unsigned j = 0; j < faces.size(); ++j) if(active[j]) {
       const auto& f = faces[j];
-      const int s = sign[f.wall];
+      const int s = f.protection;
       Scalar scale = std::numeric_limits<double>::min();
       for(unsigned i = 0; i < f.nd; ++i) scale = std::max(scale,std::max(std::abs(base.at(f.dof[i])),std::abs(static_cast<Scalar>(f.value[i]))));
       const Scalar margin = 1.e-8L*scale;
@@ -335,13 +506,13 @@ inline std::vector<Update> Solve(const std::vector<Face>& faces, const std::vect
         constraints.push_back(std::move(c));
       }
     }
-    if(!ProjectInequalities(constraints,delta)) Fail("Bernstein inequalities infeasible or not converged; original field not overwritten");
+    if(!ProjectInequalities(constraints,delta)) return false;
   }
-  if(!solved) Fail("active boundary patch did not stabilize; original field not overwritten");
+  if(!solved) return false;
 
-  std::vector<Update> updates;
+  updates.clear();
   for(const auto& p : final) {
-    if(fixed.count(p.first) && p.second != raw.at(p.first)) Fail("attempted modification on unprotected wall");
+    if(fixed.count(p.first) && p.second != raw.at(p.first)) Fail("attempted modification on unprotected face");
     if(p.second != raw.at(p.first)) updates.push_back({p.first,p.second,1});
   }
   // Use actual rounded independent-master increments for all interior slaves.
@@ -353,11 +524,11 @@ inline std::vector<Update> Solve(const std::vector<Face>& faces, const std::vect
     if(!std::isfinite(change)) Fail("nonfinite interior hanging increment");
     if(change != 0.) { updates.push_back({e.first,change,0}); ++interior; }
   }
-  std::cout << "BOUNDARY SIGN LIMITER SOLVE: step=" << step << ", active faces=" << activeCount << ", updates=" << updates.size() << ", interior hanging increments=" << interior << ", max raw wall hanging error=" << std::scientific << maxRawHangingError << ", max frozen wall hanging error=" << maxFixedHangingError << std::defaultfloat << std::endl;
-  return updates;
+  std::cout << "BOUNDARY SIGN LIMITER SOLVE: step=" << step << ", active faces=" << activeCount << ", updates=" << updates.size() << ", interior hanging increments=" << interior << ", max raw wall hanging error=" << std::scientific << maxRawHangingError << std::defaultfloat << std::endl;
+  return true;
 }
 
-inline void Limit(MultiLevelSolution& target, const std::string& name, const unsigned level, const std::vector<Face>& localFaces, const std::array<int,6>& sign, const std::vector<double>& lo, const std::vector<double>& hi, const unsigned step) {
+inline bool Limit(MultiLevelSolution& target, const std::string& name, const unsigned level, const std::vector<Face>& localFaces, const std::vector<double>& lo, const std::vector<double>& hi, const unsigned step) {
   auto& mesh = *target.GetMultilevelMesh()->GetLevel(level);
   auto* psi = target.GetSolutionLevel(level)->_Sol[target.GetIndex(name.c_str())];
   const unsigned first = psi->first_local_index(), last = psi->last_local_index();
@@ -380,12 +551,18 @@ inline void Limit(MultiLevelSolution& target, const std::string& name, const uns
   }
   const auto allRows = Gather(rows);
   std::vector<Update> updates;
-  if(!rank) updates = Solve(faces,allRows,sign,dim,step);
+  int solved = 1;
+  if(!rank) solved = Solve(faces,allRows,dim,step,updates);
+  MPI_Bcast(&solved,1,MPI_INT,0,MPI_COMM_WORLD);
+  if(!solved) {
+    if(!rank) std::cerr << "BOUNDARY SIGN LIMITER SKIPPED: step=" << step << ", local constraints infeasible or not converged; raw field retained" << std::endl;
+    return false;
+  }
   Broadcast(updates);
   std::set<unsigned> changed;
   for(const auto& u : updates) changed.insert(u.dof);
   std::set<unsigned> wallCells;
-  for(const auto& f : localFaces) if(sign[f.wall]) wallCells.insert(f.element);
+  for(const auto& f : localFaces) if(f.protection) wallCells.insert(f.element);
   std::vector<std::pair<unsigned,int>> affectedCells;
   unsigned long long localCutAway = 0, globalCutAway = 0;
   auto cellPhase = [&](const unsigned e) {
@@ -415,60 +592,70 @@ inline void Limit(MultiLevelSolution& target, const std::string& name, const uns
   if(corrected.size() != localFaces.size()) Fail("boundary face layout changed during correction");
   for(unsigned j = 0; j < corrected.size(); ++j) {
     const auto& f = corrected[j];
-    if(sign[f.wall]) { if(PrecisePhase(f) != sign[f.wall]) ++invalid; }
+    if(localFaces[j].protection) { if(PrecisePhase(f) != localFaces[j].protection) ++invalid; }
     else for(unsigned i = 0; i < f.nd; ++i) if(f.value[i] != localFaces[j].value[i]) ++invalid;
   }
   for(const auto& e : affectedCells) if(e.second && cellPhase(e.first) != e.second) ++invalid;
   MPI_Allreduce(&invalid,&globalInvalid,1,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
-  if(globalInvalid) { for(const auto& b : backup) psi->set(b.first,b.second); psi->close(); Fail("post-MPI sign validation failed or a certified bulk cell lost its sign; correction rolled back"); }
+  if(globalInvalid) {
+    for(const auto& b : backup) psi->set(b.first,b.second);
+    psi->close();
+    if(!rank) std::cerr << "BOUNDARY SIGN LIMITER ROLLBACK: step=" << step << ", face or certified bulk-cell validation failed; raw field retained" << std::endl;
+    return false;
+  }
   MPI_Allreduce(&localMax,&globalMax,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
   MPI_Allreduce(&localCutAway,&globalCutAway,1,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
   if(!rank) std::cout << "BOUNDARY SIGN LIMITER ACCEPTED: step=" << step << ", max nodal correction=" << std::scientific << globalMax << ", affected pre-existing cut/uncertified cells away from corrected walls=" << globalCutAway << std::defaultfloat << std::endl;
+  return !updates.empty();
 }
 
 // Called after the actual semi-Lagrangian Psi projection, before velocity/pressure transfer and C update.
 inline bool AfterProjection(MultiLevelSolution& source, MultiLevelSolution& target, BBoxToIel& sourceBbox, const std::string& name, const unsigned level, const std::vector<std::string>& velocity, const unsigned vLevel, const std::vector<double>& lo, const std::vector<double>& hi, const double dt, const unsigned step, const bool limit, const bool audit) {
   if(!limit && !audit) return false;
   const unsigned dim = source.GetMultilevelMesh()->GetLevel(level)->GetDimension();
-  const auto oldFaces = ReadFaces(source,name,level,lo,hi);
-  const auto newFaces = ReadFaces(target,name,level,lo,hi);
-  const auto oldStats = Summarize(oldFaces,audit);
-  const auto sign = ProtectedWalls(oldStats,dim);
-  const auto newStats = Summarize(newFaces,audit);
-  const auto violations = Violations(newStats,sign);
+  auto newFaces = ReadFaces(target,name,level,lo,hi);
+  std::array<int,6> auditSign = {};
   if(audit) {
-    Report(oldStats,sign,step,"OLD",dim);
-    Report(Summarize(Sample(source,sourceBbox,oldFaces,name,level,velocity,vLevel,lo,hi,0.,step,"A_IDENTITY",true,sign),true),sign,step,"A_IDENTITY",dim);
-    Report(Summarize(Sample(source,sourceBbox,newFaces,name,level,velocity,vLevel,lo,hi,0.,step,"B_REMESH_ONLY",false,sign),true),sign,step,"B_REMESH_ONLY",dim);
-    Report(Summarize(Sample(source,sourceBbox,oldFaces,name,level,velocity,vLevel,lo,hi,dt,step,"C_FIXED_MESH_ADVECTION",false,sign),true),sign,step,"C_FIXED_MESH_ADVECTION",dim);
-    Report(newStats,sign,step,"D_ACTUAL_TRANSPORT_RAW",dim);
+    const auto oldFaces = ReadFaces(source,name,level,lo,hi);
+    const auto oldStats = Summarize(oldFaces,true);
+    auditSign = PureSourceWallsForAudit(oldStats,dim);
+    Report(oldStats,auditSign,step,"OLD",dim);
+    Report(Summarize(Sample(source,sourceBbox,oldFaces,name,level,velocity,vLevel,lo,hi,0.,step,"A_IDENTITY",true,auditSign),true),auditSign,step,"A_IDENTITY",dim);
+    Report(Summarize(Sample(source,sourceBbox,newFaces,name,level,velocity,vLevel,lo,hi,0.,step,"B_REMESH_ONLY",false,auditSign),true),auditSign,step,"B_REMESH_ONLY",dim);
+    Report(Summarize(Sample(source,sourceBbox,oldFaces,name,level,velocity,vLevel,lo,hi,dt,step,"C_FIXED_MESH_ADVECTION",false,auditSign),true),auditSign,step,"C_FIXED_MESH_ADVECTION",dim);
+    Report(Summarize(newFaces,true),auditSign,step,"D_ACTUAL_TRANSPORT_RAW",dim);
   }
-  if(!violations) return false;
   int rank; MPI_Comm_rank(MPI_COMM_WORLD,&rank);
-  if(!rank) std::cout << "BOUNDARY SIGN LIMITER TRIGGER: step=" << step << ", uncertified/opposite faces=" << violations << ", enforcement=" << limit << std::endl;
-  // A significant opposite-sign nodal value cannot be explained by the Q2
-  // reconstruction alone. Do not hide a bad departure/evaluation with a limiter.
-  double localWrong[6] = {}, globalWrong[6] = {};
-  unsigned long long localWrongCount = 0, globalWrongCount = 0;
-  for(const auto& f : newFaces) if(sign[f.wall]) for(unsigned i = 0; i < f.nd; ++i) {
-    const double wrong = -sign[f.wall]*f.value[i];
-    if(wrong > 0.) { localWrong[f.wall] = std::max(localWrong[f.wall],wrong); ++localWrongCount; }
+  std::array<double,3> displacement;
+  if(!DisplacementBound(source,velocity,vLevel,dim,dt,displacement)) {
+    if(!rank) std::cerr << "BOUNDARY LOCAL LIMITER SKIPPED: unsupported velocity space for displacement bound" << std::endl;
+    return false;
   }
-  MPI_Allreduce(localWrong,globalWrong,6,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
-  MPI_Allreduce(&localWrongCount,&globalWrongCount,1,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
-  bool significant = false;
-  for(unsigned w = 0; w < 2*dim; ++w) {
-    if(!rank && globalWrong[w] > 0.) std::cout << "BOUNDARY TRANSPORT WRONG NODAL SIGN: step=" << step << ", wall=" << w << ", max opposite value=" << std::scientific << globalWrong[w] << std::defaultfloat << std::endl;
-    if(sign[w] && globalWrong[w] > 1.e-12*oldStats.nodalScale[w]) significant = true;
+  double localH = 0., globalH = 0.;
+  for(const auto& f : newFaces) if(Impermeable(f.wall)) localH = std::max(localH,FaceSize(FaceBox(f,dim),dim));
+  MPI_Allreduce(&localH,&globalH,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
+  if(globalH <= 0.) return false;
+  const PhaseBoxTree tree(SourceStrip(source,name,level,lo,hi,globalH,displacement));
+  std::vector<unsigned> suspicious;
+  unsigned long long local[3] = {}, global[3] = {};
+  for(unsigned j = 0; j < newFaces.size(); ++j) {
+    auto& f = newFaces[j];
+    if(!Impermeable(f.wall)) continue;
+    const auto box = FaceBox(f,dim);
+    const auto halo = ContactHalo(box,dim,FaceSize(box,dim),displacement);
+    f.protection = tree.Phase(halo);
+    if(!f.protection) { ++local[0]; continue; }
+    ++local[1];
+    if(PrecisePhase(f) != f.protection) suspicious.push_back(j);
   }
-  if(!rank && globalWrongCount) std::cout << "BOUNDARY TRANSPORT WRONG NODAL SIGN: face-node incidences=" << globalWrongCount << std::endl;
-  if(!limit) return false;
-  if(significant) Fail("opposite-sign transported wall node on a certified pure source wall; investigate interpolation rather than hiding it with a trace limiter");
-  auto repair = sign;
-  for(unsigned w = 0; w < 2*dim; ++w) if(repair[w] && !(newStats.count[w][1]+newStats.count[w][1-repair[w]])) repair[w] = 0;
-  Limit(target,name,level,newFaces,repair,lo,hi,step);
-  if(audit) Report(Summarize(ReadFaces(target,name,level,lo,hi),true),sign,step,"D_AFTER_LIMITER",dim);
-  return true;
+  VerifySuspiciousFaces(source,sourceBbox,newFaces,suspicious,name,level,velocity,vLevel,lo,hi,dt,step);
+  for(const unsigned j : suspicious) if(newFaces[j].protection) ++local[2];
+  MPI_Allreduce(local,global,3,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
+  if(!rank && (audit || global[2])) std::cout << "BOUNDARY LOCAL LIMITER: step=" << step << ", contact-enabled/uncertified faces=" << global[0] << ", initially protected=" << global[1] << ", verified violations=" << global[2] << ", enforcement=" << limit << std::endl;
+  if(!limit || !global[2]) return false;
+  const bool corrected = Limit(target,name,level,newFaces,lo,hi,step);
+  if(audit && corrected) Report(Summarize(ReadFaces(target,name,level,lo,hi),true),auditSign,step,"D_AFTER_LIMITER",dim);
+  return corrected;
 }
 
 } // namespace boundary_transport

@@ -1,11 +1,15 @@
 #pragma once
 
-// ex46-specific header-only level-set reinitialization.
-// Save alongside ex46.cpp. The existing include after Utils.hpp is valid.
-// Weighted H1 projection uses standard volumetric Gauss quadrature only.
-// No dependency on the Navier-Stokes surface integration configuration.
+// Q1 enriched reinitialization for QUAD9/HEX27, including native AMR constraints.
+// Drop-in replacement for applications/MultiPhase/includeLS/EnrichedReinit.hpp.
+// enriched-nodal (alias q1): g_h * w_h evaluated at Q2 nodes.
+// enriched-projection: same Q1 fit followed by the existing weighted Q2 projection.
+// The geometric reconstruction, marker selection, and Newton settings are unchanged.
+// Only the finest mesh (all active leaves) is used; no persistent fields are added.
 
 #include <algorithm>
+#include <array>
+#include <map>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
@@ -19,6 +23,8 @@
 #include <petscksp.h>
 
 #include "MultiLevelSolution.hpp"
+#include "Solution.hpp"
+#include "NumericVector.hpp"
 #include "Fem.hpp"
 #include "../includeLS/Reinit.hpp"
 
@@ -27,8 +33,8 @@ namespace enriched_reinit {
 
 using namespace femus;
 
-// The only run-time reinitialization option is the method. Numerical
-// parameters stay here, including the interface weight and band width.
+// Numerical parameters retained from the supplied header. alpha controls
+// the Q1 fit; beta/interfaceWeight/bandWidth affect only the optional projection.
 enum class ReinitMethod {
   Geometric,
   EnrichedNodal,
@@ -61,51 +67,12 @@ inline bool ParseReinitOption(int argc, char** argv, int& i,
     throw std::invalid_argument("Missing --reinit-method value");
   const std::string value = argv[++i];
   if(value == "geometric") options.method = ReinitMethod::Geometric;
-  else if(value == "enriched-nodal") options.method = ReinitMethod::EnrichedNodal;
+  else if(value == "enriched-nodal" || value == "q1") options.method = ReinitMethod::EnrichedNodal;
   else if(value == "enriched-projection") options.method = ReinitMethod::EnrichedProjection;
   else throw std::invalid_argument("Invalid reinitialization method: " + value);
   return true;
 }
 
-
-inline std::vector<unsigned> EnrichedTensorOrdering(const elem_type* fe, unsigned dim,
-                                             unsigned n) {
-  std::vector<double> lo(dim, std::numeric_limits<double>::max());
-  std::vector<double> hi(dim, -std::numeric_limits<double>::max());
-  for(unsigned i=0;i<n;++i) {
-    const double* x=fe->GetBasis()->GetXcoarse(i);
-    for(unsigned d=0;d<dim;++d) {
-      lo[d]=std::min(lo[d],x[d]); hi[d]=std::max(hi[d],x[d]);
-    }
-  }
-  std::vector<unsigned> order(n,n);
-  for(unsigned i=0;i<n;++i) {
-    const double* x=fe->GetBasis()->GetXcoarse(i);
-    unsigned index=0, stride=1;
-    for(unsigned d=0;d<dim;++d) {
-      if(!(hi[d]>lo[d])) return {};
-      const double a=2.*(x[d]-lo[d])/(hi[d]-lo[d]);
-      const long j=std::lround(a);
-      if(j<0 || j>2 || std::abs(a-j)>1.e-10) return {};
-      index+=static_cast<unsigned>(j)*stride; stride*=3;
-    }
-    if(index>=n || order[index]!=n) return {};
-    order[index]=i;
-  }
-  return order;
-}
-
-inline void EnrichedNodalToBernstein(std::vector<double>& v,unsigned dim) {
-  unsigned stride=1;
-  for(unsigned d=0;d<dim;++d,stride*=3) {
-    for(unsigned base=0;base<v.size();base+=3*stride) {
-      for(unsigned j=0;j<stride;++j) {
-        const unsigned a=base+j,b=a+stride,c=b+stride;
-        v[b]=2.*v[b]-.5*(v[a]+v[c]);
-      }
-    }
-  }
-}
 
 // RAII for the temporary PETSc objects. All ranks enter/leave collectively.
 struct ReinitLinearSystem {
@@ -210,48 +177,9 @@ inline double ReinitRadius(const ReinitMeshData& m, const ReinitElementData& c,
   return std::max(0.,r);
 }
 
-// First assembly: Phi_i = g*N_i; target is the geometrical field d.
-inline void AssembleReinitEnrichment(const ReinitMeshData& m, NumericVector& original,
-                              NumericVector& target, const ReinitOptions& o,
-                              bool axisymmetric, double axisCoordinate, ReinitLinearSystem& p) {
-  int ok=1;
-  try {
-    for(unsigned e=m.mesh._elementOffset[m.rank];e<m.mesh._elementOffset[m.rank+1];++e) {
-      ReinitElementData c(m,e,original,target);
-      const double a=o.alpha*c.h*c.h;
-      std::vector<PetscScalar> A(m.nd*m.nd,0.), b(m.nd,0.);
-      std::vector<double> N,grad,P(m.nd),DP(m.nd*m.dim),dg(m.dim),dd(m.dim);
-      for(unsigned q=0;q<m.fe->GetGaussPointNumber();++q) {
-        double weight=0.; m.fe->Jacobian(c.X,q,weight,N,grad);
-        weight*=ReinitRadius(m,c,N,axisymmetric,axisCoordinate);
-        double g=0.,d=0.; std::fill(dg.begin(),dg.end(),0.); std::fill(dd.begin(),dd.end(),0.);
-        for(unsigned i=0;i<m.nd;++i) {
-          g+=c.g[i]*N[i]; d+=c.t[i]*N[i];
-          for(unsigned k=0;k<m.dim;++k) { dg[k]+=c.g[i]*grad[i*m.dim+k]; dd[k]+=c.t[i]*grad[i*m.dim+k]; }
-        }
-        for(unsigned i=0;i<m.nd;++i) {
-          P[i]=g*N[i];
-          for(unsigned k=0;k<m.dim;++k) DP[i*m.dim+k]=dg[k]*N[i]+g*grad[i*m.dim+k];
-        }
-        for(unsigned i=0;i<m.nd;++i) {
-          double v=P[i]*d;
-          for(unsigned k=0;k<m.dim;++k) v+=a*DP[i*m.dim+k]*dd[k];
-          b[i]+=weight*v;
-          for(unsigned j=0;j<m.nd;++j) {
-            double z=P[i]*P[j];
-            for(unsigned k=0;k<m.dim;++k) z+=a*DP[i*m.dim+k]*DP[j*m.dim+k];
-            A[i*m.nd+j]+=weight*z;
-          }
-        }
-      }
-      AddReinitElement(m,p,c,A,b);
-    }
-  } catch(const std::exception& e) { ok=0; std::cerr<<"[Reinit rank "<<m.rank<<"] "<<e.what()<<'\n'; }
-  if(!ReinitAllValid(ok)) throw std::runtime_error("Enrichment assembly failed");
-  CloseReinitSystem(m,p);
-}
-
-// Second assembly: spatially weighted H1 projection of the actual Q4 product.
+// Optional second assembly: spatially weighted H1 projection of the Q3 product.
+// The Q1 multiplier is evaluated exactly at Q2 nodes before this stage.
+// This legacy projection stage does not impose Q2 hanging-node constraints.
 // The original level set defines the weight; no cut-cell classification or
 // surface integration is required. Both H1 terms receive the same weight.
 inline void AssembleReinitProjection(const ReinitMeshData& m, NumericVector& original,
@@ -371,41 +299,226 @@ inline void SolveReinitSystem(const ReinitMeshData& m, ReinitLinearSystem& p,
   if(!ReinitAllValid(ok)) throw std::runtime_error("Nonfinite reinit solution");
 }
 
-inline void LimitReinitMultiplier(const ReinitMeshData& m, NumericVector& multiplier) {
-  const auto order=EnrichedTensorOrdering(m.fe,m.dim,m.nd);
-  if(!ReinitAllValid(order.size()==m.nd)) throw std::runtime_error("Invalid tensor node ordering");
-  double localMin=std::numeric_limits<double>::max(), localMax=-localMin;
-  int ok=1; std::vector<double> bern(m.nd);
-  for(unsigned e=m.mesh._elementOffset[m.rank];e<m.mesh._elementOffset[m.rank+1];++e) {
-    for(unsigned i=0;i<m.nd;++i) bern[i]=multiplier(m.mesh.GetSolutionDof(order[i],e,m.type));
-    EnrichedNodalToBernstein(bern,m.dim);
-    for(double v:bern) { if(!std::isfinite(v)) ok=0; localMin=std::min(localMin,v); localMax=std::max(localMax,v); }
-  }
-  if(!ReinitAllValid(ok)) throw std::runtime_error("Nonfinite Bernstein coefficient");
-  double bmin=0.,bmax=0.;
-  MPI_Allreduce(&localMin,&bmin,1,MPI_DOUBLE,MPI_MIN,m.comm);
-  MPI_Allreduce(&localMax,&bmax,1,MPI_DOUBLE,MPI_MAX,m.comm);
-  constexpr double floor=1.e-6;
-  const double theta=bmin>=floor?1.:(1.-2.*floor)/(1.-bmin);
-  if(theta<1.) {
-    std::vector<double> limited(m.last-m.first);
-    for(unsigned i=m.first;i<m.last;++i) limited[i-m.first]=(1.-theta)+theta*multiplier(i);
-    for(unsigned i=m.first;i<m.last;++i) multiplier.set(i,limited[i-m.first]);
-    multiplier.close();
-  }
-  // Verify the actual rounded coefficients after damping.
-  double limitedLocal=std::numeric_limits<double>::max();
-  for(unsigned e=m.mesh._elementOffset[m.rank];e<m.mesh._elementOffset[m.rank+1];++e) {
-    for(unsigned i=0;i<m.nd;++i) bern[i]=multiplier(m.mesh.GetSolutionDof(order[i],e,m.type));
-    EnrichedNodalToBernstein(bern,m.dim);
-    for(double v:bern) { if(!std::isfinite(v)||v<floor) ok=0; limitedLocal=std::min(limitedLocal,v); }
-  }
-  if(!ReinitAllValid(ok)) throw std::runtime_error("Multiplier positivity verification failed");
-  double limitedMin=0.;
-  MPI_Allreduce(&limitedLocal,&limitedMin,1,MPI_DOUBLE,MPI_MIN,m.comm);
-  if(m.rank==0) std::cout<<"[ReinitMultiplier] min_B="<<bmin<<" max_B="<<bmax
-    <<" theta="<<theta<<" limited_min_B="<<limitedMin<<'\n';
+// Q1 multiplier implementation, adapted from the native ex48 benchmark.
+namespace q1_detail {
+template<unsigned Dim> struct ElementTraits {
+  static constexpr unsigned nq1 = 1u << Dim;
+  static constexpr unsigned nq2 = Dim == 2 ? 9u : 27u;
+  static constexpr GeomElType geom = Dim == 2 ? QUAD : HEX;
+};
+template<unsigned Dim> constexpr unsigned ElementTraits<Dim>::nq1;
+template<unsigned Dim> constexpr unsigned ElementTraits<Dim>::nq2;
+template<unsigned Dim> constexpr GeomElType ElementTraits<Dim>::geom;
+constexpr double floorW=1.e-6;
+#define ENRICHED_Q1_PETSC_CALL(call) PetscCallAbort(PETSC_COMM_WORLD,(call))
+inline void require(bool ok,const char* message) {
+  if(!ok) throw std::runtime_error(message);
 }
+inline void collectiveRequire(bool ok,const char* message) {
+  if(!ReinitAllValid(ok)) throw std::runtime_error(message);
+}
+inline double globalMax(double x) {
+  double v=0.; MPI_Allreduce(&x,&v,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD); return v;
+}
+inline unsigned long long globalSum(unsigned long long x) {
+  unsigned long long v=0; MPI_Allreduce(&x,&v,1,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD); return v;
+}
+
+template<unsigned Dim> using Transfer=std::array<std::array<double,(1u<<Dim)>,(Dim==2?9u:27u)>;
+// Q1 basis and physical gradients reconstructed exactly through Q2 basis.
+template<unsigned Dim,class Scalar,class Array>
+void accumulate(const Transfer<Dim>& T,const Array& g,const Array& d,
+                const double* N,const double* D,double weight,double h2,
+                std::array<Scalar,(1u<<Dim)*(1u<<Dim)>& K,
+                std::array<Scalar,(1u<<Dim)>& f) {
+  static_assert(Dim==2||Dim==3,"QUAD9/HEX27 only");
+  constexpr unsigned n1=1u<<Dim,n2=Dim==2?9u:27u;
+  double gv=0.,dv=0.;double dg[Dim]={},dd[Dim]={};
+  double L[n1]={},DL[n1][Dim]={};
+  for(unsigned i=0;i<n2;++i){
+    gv+=N[i]*g[i];dv+=N[i]*d[i];
+    for(unsigned k=0;k<Dim;++k){dg[k]+=D[Dim*i+k]*g[i];dd[k]+=D[Dim*i+k]*d[i];}
+    for(unsigned j=0;j<n1;++j){L[j]+=T[i][j]*N[i];for(unsigned k=0;k<Dim;++k)DL[j][k]+=T[i][j]*D[Dim*i+k];}
+  }
+  double B[n1],DB[n1][Dim];
+  for(unsigned j=0;j<n1;++j){B[j]=gv*L[j];for(unsigned k=0;k<Dim;++k)DB[j][k]=dg[k]*L[j]+gv*DL[j][k];}
+  for(unsigned i=0;i<n1;++i){
+    double gradRhs=0.;for(unsigned k=0;k<Dim;++k)gradRhs+=DB[i][k]*dd[k];
+    f[i]+=weight*(B[i]*dv+h2*gradRhs);
+    for(unsigned j=0;j<n1;++j){double gradMat=0.;for(unsigned k=0;k<Dim;++k)gradMat+=DB[i][k]*DB[j][k];K[n1*i+j]+=weight*(B[i]*B[j]+h2*gradMat);}
+  }
+}
+
+struct Layout {
+  Mesh& m; unsigned type,first,last,total;
+  Layout(Mesh& mesh,unsigned t):m(mesh),type(t),first(m._dofOffset[t][m.processor_id()]),last(m._dofOffset[t][m.processor_id()+1]),total(m._dofOffset[t].back()){
+    collectiveRequire(static_cast<unsigned long long>(total)<=static_cast<unsigned long long>(std::numeric_limits<PetscInt>::max()),"PETSc index overflow");
+  }
+  PetscInt n()const{return static_cast<PetscInt>(last-first);}
+  PetscInt N()const{return static_cast<PetscInt>(total);}
+};
+struct MatOwner {Mat v=nullptr;~MatOwner(){if(v)MatDestroy(&v);} MatOwner()=default;MatOwner(const MatOwner&)=delete;MatOwner& operator=(const MatOwner&)=delete;};
+struct VecOwner {Vec v=nullptr;~VecOwner(){if(v)VecDestroy(&v);} VecOwner()=default;VecOwner(const VecOwner&)=delete;VecOwner& operator=(const VecOwner&)=delete;};
+struct KSPOwner {KSP v=nullptr;~KSPOwner(){if(v)KSPDestroy(&v);} };
+inline void matrix(Mat& A,const Layout& l,const Layout& r,PetscInt estimate){ENRICHED_Q1_PETSC_CALL(MatCreateAIJ(PETSC_COMM_WORLD,l.n(),r.n(),l.N(),r.N(),std::min(r.n(),estimate),nullptr,std::min(r.N()-r.n(),estimate),nullptr,&A));ENRICHED_Q1_PETSC_CALL(MatSetOption(A,MAT_NEW_NONZERO_ALLOCATION_ERR,PETSC_FALSE));}
+inline void finishAssembly(Mat A){ENRICHED_Q1_PETSC_CALL(MatAssemblyBegin(A,MAT_FINAL_ASSEMBLY));ENRICHED_Q1_PETSC_CALL(MatAssemblyEnd(A,MAT_FINAL_ASSEMBLY));}
+inline void finishAssembly(Vec v){ENRICHED_Q1_PETSC_CALL(VecAssemblyBegin(v));ENRICHED_Q1_PETSC_CALL(VecAssemblyEnd(v));}
+inline void ownership(Vec v,const Layout& l){PetscInt a,b;ENRICHED_Q1_PETSC_CALL(VecGetOwnershipRange(v,&a,&b));collectiveRequire(a==PetscInt(l.first)&&b==PetscInt(l.last),"PETSc/FEMuS ownership mismatch");}
+inline void toPetsc(NumericVector& src,Vec dst,const Layout& l){ownership(dst,l);PetscScalar* a;ENRICHED_Q1_PETSC_CALL(VecGetArray(dst,&a));for(unsigned i=l.first;i<l.last;++i)a[i-l.first]=src(i);ENRICHED_Q1_PETSC_CALL(VecRestoreArray(dst,&a));}
+inline void fromPetsc(Vec src,NumericVector& dst,const Layout& l){ownership(src,l);const PetscScalar* a;ENRICHED_Q1_PETSC_CALL(VecGetArrayRead(src,&a));bool ok=true;for(unsigned i=l.first;i<l.last;++i){double z=PetscRealPart(a[i-l.first]);ok=ok&&std::isfinite(z);dst.set(i,z);}ENRICHED_Q1_PETSC_CALL(VecRestoreArrayRead(src,&a));dst.close();collectiveRequire(ok,"Nonfinite field");}
+
+// Native AMR restriction map is master -> descendants, with a zero diagonal
+// for slaves (Elem::GetAMRRestriction, flattened genealogy). FEMuS transposes
+// this map in BuildAmrProlongatorMatrix. Build exactly that prolongator here.
+struct Constraints {
+  const Layout& l; MatOwner P; std::vector<PetscInt> slaves; unsigned long long count=0;
+  explicit Constraints(const Layout& a):l(a){
+    auto& map=l.m.GetAmrRestrictionMap().at(l.type);matrix(P.v,l,l,5);bool ok=true;
+    for(unsigned i=l.first;i<l.last;++i){auto it=map.find(i);PetscInt col=i;
+      if(it==map.end()){ENRICHED_Q1_PETSC_CALL(MatSetValue(P.v,col,col,1.,INSERT_VALUES));continue;}
+      auto diag=it->second.find(i);if(diag==it->second.end()){ok=false;continue;}
+      if(std::abs(diag->second)<1.e-13){slaves.push_back(col);for(auto kv:it->second)ok=ok&&std::abs(kv.second)<1.e-13;continue;}
+      ok=ok&&std::abs(diag->second-1.)<1.e-12;
+      for(auto kv:it->second){ok=ok&&kv.first<l.total&&std::isfinite(kv.second)&&(l.type!=0||kv.second>=-1.e-12);if(std::abs(kv.second)>1.e-15)ENRICHED_Q1_PETSC_CALL(MatSetValue(P.v,PetscInt(kv.first),col,kv.second,INSERT_VALUES));}
+    }
+    collectiveRequire(ok,"Unexpected native AMR restriction map");finishAssembly(P.v);count=globalSum(slaves.size());
+    VecOwner x,y;ENRICHED_Q1_PETSC_CALL(MatCreateVecs(P.v,&x.v,&y.v));ENRICHED_Q1_PETSC_CALL(VecSet(x.v,1.));ENRICHED_Q1_PETSC_CALL(MatMult(P.v,x.v,y.v));ENRICHED_Q1_PETSC_CALL(VecShift(y.v,-1.));PetscReal err;ENRICHED_Q1_PETSC_CALL(VecNorm(y.v,NORM_INFINITY,&err));collectiveRequire(err<1.e-10,"AMR prolongation does not preserve constants");
+    // Verify idempotence on a nonconstant distributed vector, not just ones.
+    PetscScalar* p;ENRICHED_Q1_PETSC_CALL(VecGetArray(x.v,&p));for(unsigned i=l.first;i<l.last;++i)p[i-l.first]=std::sin(.01*double(i));ENRICHED_Q1_PETSC_CALL(VecRestoreArray(x.v,&p));ENRICHED_Q1_PETSC_CALL(MatMult(P.v,x.v,y.v));ENRICHED_Q1_PETSC_CALL(MatMult(P.v,y.v,x.v));ENRICHED_Q1_PETSC_CALL(VecAXPY(x.v,-1.,y.v));ENRICHED_Q1_PETSC_CALL(VecNorm(x.v,NORM_INFINITY,&err));collectiveRequire(err<1.e-10,"AMR restriction map is not flattened/idempotent");
+  }
+  double defect(NumericVector& u) const {
+    if(!count)return 0.;VecOwner x,y;ENRICHED_Q1_PETSC_CALL(MatCreateVecs(P.v,&x.v,&y.v));toPetsc(u,x.v,l);ENRICHED_Q1_PETSC_CALL(MatMult(P.v,x.v,y.v));ENRICHED_Q1_PETSC_CALL(VecAXPY(x.v,-1.,y.v));PetscReal change;ENRICHED_Q1_PETSC_CALL(VecNorm(x.v,NORM_INFINITY,&change));return change;
+  }
+};
+
+
+template<unsigned Dim> Transfer<Dim> transfer(Mesh& m){
+  constexpr unsigned nq1=ElementTraits<Dim>::nq1,nq2=ElementTraits<Dim>::nq2;
+  Transfer<Dim> T{};auto* q1=m._finiteElement[ElementTraits<Dim>::geom][0];auto* q2=m._finiteElement[ElementTraits<Dim>::geom][2];
+  for(unsigned i=0;i<nq2;++i){const double* x=q2->GetBasis()->GetXcoarse(i);std::vector<double> xi(x,x+Dim),L;q1->GetPhi(L,xi);require(L.size()==nq1,"Bad Q1 shape count");double sum=0;for(unsigned j=0;j<nq1;++j){T[i][j]=L[j];sum+=L[j];require(L[j]>=-1.e-13,"Negative Q1 basis at Q2 node");}require(std::abs(sum-1.)<1.e-12,"Q1 partition of unity");}return T;
+}
+
+// Assemble on every active leaf. Use the isoparametric Q2 Jacobian, not a
+// Cartesian bounding-box approximation: h_K = |K|^(1/Dim), as in ex46.
+// Axisymmetric weighting changes the integrand but not the geometric h_K.
+template<unsigned Dim>
+void assemble(Mesh& m, NumericVector& g, NumericVector& d,
+              const Layout& l, const ReinitOptions& o,
+              bool axisymmetric, double axisCoordinate, Mat& A, Vec& b) {
+  constexpr unsigned n1=ElementTraits<Dim>::nq1, n2=ElementTraits<Dim>::nq2;
+  Fem fem(10u,Dim);
+  const auto* fe=fem.GetFiniteElement(ElementTraits<Dim>::geom,2);
+  const auto T=transfer<Dim>(m);
+  matrix(A,l,l,Dim==2?16:64);
+  ENRICHED_Q1_PETSC_CALL(MatCreateVecs(A,nullptr,&b)); ENRICHED_Q1_PETSC_CALL(VecSet(b,0.));
+  const unsigned nq=fe->GetGaussPointNumber();
+  const unsigned rank=m.processor_id();
+  if(rank==0) std::cout<<"[ReinitQ1VolumeRule] degree=10 points="<<nq<<'\n';
+  std::vector<double> weights(nq),N,grad;
+  std::vector<std::array<double,n2>> shape(nq);
+  std::vector<std::array<double,n2*Dim>> gradient(nq);
+  std::vector<std::vector<double>> X(Dim,std::vector<double>(n2));
+  for(unsigned e=m._elementOffset[rank]; e<m._elementOffset[rank+1]; ++e) {
+    require(m.GetElementType(e)==ElementTraits<Dim>::geom &&
+            m.GetElementDofNumber(e,0)==n1 && m.GetElementDofNumber(e,2)==n2,
+            "QUAD9/HEX27 Q1-Q2 layout required");
+    std::array<double,n2> old{},target{};
+    std::array<PetscInt,n1> ids{};
+    for(unsigned i=0;i<n2;++i) {
+      const unsigned id=m.GetSolutionDof(i,e,2);
+      old[i]=g(id); target[i]=d(id);
+      require(std::isfinite(old[i])&&std::isfinite(target[i]),"Nonfinite reinit field");
+      for(unsigned k=0;k<Dim;++k) X[k][i]=(*m._topology->_Sol[k])(id);
+    }
+    for(unsigned i=0;i<n1;++i) ids[i]=static_cast<PetscInt>(m.GetSolutionDof(i,e,0));
+    // Cache local shape values/physical gradients for the two passes.
+    double measure=0.;
+    for(unsigned q=0;q<nq;++q) {
+      double wt=0.; fe->Jacobian(X,q,wt,N,grad);
+      require(wt>0.&&std::isfinite(wt)&&N.size()==n2&&grad.size()==n2*Dim,
+              "Invalid Q1 volume quadrature");
+      measure+=wt; weights[q]=wt;
+      std::copy(N.begin(),N.end(),shape[q].begin());
+      std::copy(grad.begin(),grad.end(),gradient[q].begin());
+      if(axisymmetric) {
+        double radius=0.; for(unsigned i=0;i<n2;++i) radius+=(X[0][i]-axisCoordinate)*N[i];
+        require(std::isfinite(radius)&&radius>=-1.e-12,"Invalid reinit radial coordinate");
+        weights[q]*=std::max(0.,radius);
+      }
+    }
+    require(measure>0.&&std::isfinite(measure),"Invalid Q1 cell measure");
+    const double h2=o.alpha*std::pow(measure,2./Dim);
+    std::array<PetscScalar,n1*n1> K{};
+    std::array<PetscScalar,n1> f{};
+    for(unsigned q=0;q<nq;++q)
+      accumulate<Dim>(T,old,target,shape[q].data(),gradient[q].data(),weights[q],h2,K,f);
+    for(auto v:K) require(std::isfinite(PetscRealPart(v)),"Nonfinite Q1 matrix");
+    for(auto v:f) require(std::isfinite(PetscRealPart(v)),"Nonfinite Q1 RHS");
+    ENRICHED_Q1_PETSC_CALL(MatSetValues(A,n1,ids.data(),n1,ids.data(),K.data(),ADD_VALUES));
+    ENRICHED_Q1_PETSC_CALL(VecSetValues(b,n1,ids.data(),f.data(),ADD_VALUES));
+  }
+  finishAssembly(A); finishAssembly(b);
+}
+
+struct SolveReport{double residual=0.,theta=1.,minimum=0.,maxConstraintDefect=0.;unsigned long long slaves=0;};
+template<unsigned Dim> SolveReport solveQ1(Mesh& m,NumericVector& g,NumericVector& d,NumericVector& w,NumericVector& w2,const ReinitOptions& o,bool axisymmetric,double axisCoordinate){
+  constexpr unsigned nq1=ElementTraits<Dim>::nq1,nq2=ElementTraits<Dim>::nq2;
+  Layout l(m,0),l2(m,2);Constraints c(l);MatOwner A,K;VecOwner b,rhs,x,scale,res,y;KSPOwner ksp;
+  assemble<Dim>(m,g,d,l,o,axisymmetric,axisCoordinate,A.v,b.v);
+  ENRICHED_Q1_PETSC_CALL(MatPtAP(A.v,c.P.v,MAT_INITIAL_MATRIX,PETSC_DEFAULT,&K.v));ENRICHED_Q1_PETSC_CALL(MatSetOption(K.v,MAT_NEW_NONZERO_ALLOCATION_ERR,PETSC_FALSE));
+  ENRICHED_Q1_PETSC_CALL(MatCreateVecs(K.v,&x.v,&rhs.v));ENRICHED_Q1_PETSC_CALL(MatMultTranspose(c.P.v,b.v,rhs.v));ENRICHED_Q1_PETSC_CALL(VecSet(x.v,0.));
+  // Dummy slave columns are zero: identity rows/columns make the full-sized
+  // constrained system nonsingular, without changing any master equation.
+  ENRICHED_Q1_PETSC_CALL(MatZeroRowsColumns(K.v,PetscInt(c.slaves.size()),c.slaves.data(),1.,x.v,rhs.v));
+  ENRICHED_Q1_PETSC_CALL(VecDuplicate(rhs.v,&scale.v));ENRICHED_Q1_PETSC_CALL(VecDuplicate(rhs.v,&res.v));ENRICHED_Q1_PETSC_CALL(VecDuplicate(rhs.v,&y.v));
+  ENRICHED_Q1_PETSC_CALL(MatGetDiagonal(K.v,scale.v));PetscReal minD;ENRICHED_Q1_PETSC_CALL(VecMin(scale.v,nullptr,&minD));collectiveRequire(minD>0.&&std::isfinite(minD),"Degenerate Q1 matrix");
+  ENRICHED_Q1_PETSC_CALL(VecSqrtAbs(scale.v));ENRICHED_Q1_PETSC_CALL(VecReciprocal(scale.v));ENRICHED_Q1_PETSC_CALL(MatDiagonalScale(K.v,scale.v,scale.v));ENRICHED_Q1_PETSC_CALL(VecPointwiseMult(rhs.v,scale.v,rhs.v));ENRICHED_Q1_PETSC_CALL(MatSetOption(K.v,MAT_SYMMETRIC,PETSC_TRUE));
+  ENRICHED_Q1_PETSC_CALL(KSPCreate(PETSC_COMM_WORLD,&ksp.v));ENRICHED_Q1_PETSC_CALL(KSPSetOptionsPrefix(ksp.v,"reinit_enrich_"));ENRICHED_Q1_PETSC_CALL(KSPSetOperators(ksp.v,K.v,K.v));ENRICHED_Q1_PETSC_CALL(KSPSetType(ksp.v,KSPPREONLY));PC pc;ENRICHED_Q1_PETSC_CALL(KSPGetPC(ksp.v,&pc));ENRICHED_Q1_PETSC_CALL(PCSetType(pc,PCLU));ENRICHED_Q1_PETSC_CALL(PCFactorSetMatSolverType(pc,MATSOLVERMUMPS));ENRICHED_Q1_PETSC_CALL(KSPSetTolerances(ksp.v,1.e-12,1.e-14,PETSC_DEFAULT,4000));ENRICHED_Q1_PETSC_CALL(KSPSetFromOptions(ksp.v));ENRICHED_Q1_PETSC_CALL(KSPSolve(ksp.v,rhs.v,x.v));
+  KSPConvergedReason reason;ENRICHED_Q1_PETSC_CALL(KSPGetConvergedReason(ksp.v,&reason));ENRICHED_Q1_PETSC_CALL(MatMult(K.v,x.v,res.v));ENRICHED_Q1_PETSC_CALL(VecAXPY(res.v,-1.,rhs.v));PetscReal rn,bn;ENRICHED_Q1_PETSC_CALL(VecNorm(res.v,NORM_2,&rn));ENRICHED_Q1_PETSC_CALL(VecNorm(rhs.v,NORM_2,&bn));SolveReport report;report.residual=rn/std::max(double(bn),1.e-30);report.slaves=c.count;collectiveRequire(reason>0&&std::isfinite(report.residual)&&report.residual<1.e-10,"Q1 solve failed residual check");
+  ENRICHED_Q1_PETSC_CALL(VecPointwiseMult(x.v,scale.v,x.v));ENRICHED_Q1_PETSC_CALL(MatMult(c.P.v,x.v,y.v));PetscReal mn;ENRICHED_Q1_PETSC_CALL(VecMin(y.v,nullptr,&mn));collectiveRequire(std::isfinite(mn),"Nonfinite Q1 multiplier");report.theta=mn>=floorW?1.:(1.-2.*floorW)/(1.-mn);ENRICHED_Q1_PETSC_CALL(VecScale(y.v,report.theta));ENRICHED_Q1_PETSC_CALL(VecShift(y.v,1.-report.theta));ENRICHED_Q1_PETSC_CALL(VecMin(y.v,nullptr,&mn));report.minimum=mn;collectiveRequire(mn>=floorW,"Q1 positivity failed");fromPetsc(y.v,w,l);report.maxConstraintDefect=c.defect(w);collectiveRequire(report.maxConstraintDefect<1.e-10,"Q1 hanging-node constraint violation");
+  ENRICHED_Q1_PETSC_CALL(KSPDestroy(&ksp.v));
+  ENRICHED_Q1_PETSC_CALL(MatDestroy(&K.v));
+  ENRICHED_Q1_PETSC_CALL(MatDestroy(&A.v));
+  ENRICHED_Q1_PETSC_CALL(MatDestroy(&c.P.v));
+  // Evaluate the same multilinear multiplier at all Q2 nodes. Owners choose
+  // a local incident cell; after closing, verify every incident cell including
+  // nonconforming neighbors agrees, to catch inconsistent transfer/constraints.
+  const auto T=transfer<Dim>(m);std::vector<double> vals(l2.last-l2.first,std::numeric_limits<double>::quiet_NaN());
+  for(unsigned e=m._elementOffset[m.processor_id()];e<m._elementOffset[m.processor_id()+1];++e){double z[nq1];for(unsigned j=0;j<nq1;++j)z[j]=w(m.GetSolutionDof(j,e,0));for(unsigned i=0;i<nq2;++i){unsigned id=m.GetSolutionDof(i,e,2);if(id<l2.first||id>=l2.last)continue;double v=0.;for(unsigned j=0;j<nq1;++j)v+=T[i][j]*z[j];if(!std::isfinite(vals[id-l2.first]))vals[id-l2.first]=v;}}
+  bool ok=true;for(unsigned i=l2.first;i<l2.last;++i){double z=vals[i-l2.first];ok=ok&&std::isfinite(z)&&z>=floorW-1.e-13;w2.set(i,std::isfinite(z)?z:0.);}w2.close();collectiveRequire(ok,"Incomplete Q1 to Q2 transfer");
+  double jump=0.;for(unsigned e=m._elementOffset[m.processor_id()];e<m._elementOffset[m.processor_id()+1];++e){double z[nq1];for(unsigned j=0;j<nq1;++j)z[j]=w(m.GetSolutionDof(j,e,0));for(unsigned i=0;i<nq2;++i){double v=0.;for(unsigned j=0;j<nq1;++j)v+=T[i][j]*z[j];jump=std::max(jump,std::abs(v-w2(m.GetSolutionDof(i,e,2)))/std::max(1.,std::abs(v)));}}
+  const double globalJump=globalMax(jump);collectiveRequire(globalJump<1.e-10,"Inconsistent Q1 nodal evaluation across AMR cells");
+  double q2Defect=0.;
+  if(c.count) {
+    Constraints c2(l2);
+    q2Defect=c2.defect(w2);
+    collectiveRequire(q2Defect<1.e-9,"Q1 multiplier violates Q2 AMR constraints");
+  }
+  if(m.processor_id()==0)std::cout<<"[ReinitQ1] dofs="<<l.total<<" slaves="<<c.count<<" residual="<<report.residual<<" theta="<<report.theta<<" min="<<report.minimum<<" constraint_defect="<<report.maxConstraintDefect<<" q2_transfer_defect="<<q2Defect<<" transfer_jump="<<globalJump<<'\n';
+  return report;
+}
+
+
+#undef ENRICHED_Q1_PETSC_CALL
+} // namespace q1_detail
+
+inline void ComputeQ1Multiplier(Mesh& mesh, NumericVector& original,
+                                NumericVector& target, NumericVector& multiplierQ2,
+                                const ReinitOptions& o, bool axisymmetric,
+                                double axisCoordinate) {
+  // A temporary finest-level Solution supplies the native type-0 ghost layout.
+  // Do not add variables to the caller's MultiLevelSolution or change Psi indices.
+  Solution temporary(&mesh);
+  temporary.AddSolution("ReinitW", LAGRANGE, FIRST, 0, false);
+  temporary.ResizeSolutionVector("ReinitW");
+  NumericVector& w=*temporary._Sol[temporary.GetIndex("ReinitW")];
+  if(mesh.GetDimension()==2)
+    q1_detail::solveQ1<2>(mesh,original,target,w,multiplierQ2,o,axisymmetric,axisCoordinate);
+  else if(mesh.GetDimension()==3 && !axisymmetric)
+    q1_detail::solveQ1<3>(mesh,original,target,w,multiplierQ2,o,false,axisCoordinate);
+  else throw std::runtime_error("Unsupported Q1 reinitialization dimension");
+}
+
 // No persistent fields are added to MultiLevelSolution. Existing Psi contains
 // the geometric target until BOTH requested stages have succeeded.
 inline void ReinitEnriched(MultiLevelSolution& sol, const std::string& psiName,
@@ -421,32 +534,32 @@ inline void ReinitEnriched(MultiLevelSolution& sol, const std::string& psiName,
   NumericVector& target=*sol.GetLevel(level)->_Sol[sol.GetIndex(psiName.c_str())];
   if(!ReinitAllValid(type==2 && (finest.GetDimension()==2||finest.GetDimension()==3)
       && (!axisymmetric||finest.GetDimension()==2))) throw std::runtime_error("Reinit requires QUAD9/HEX27");
-  ReinitMeshData m(finest,type);
-  int ok=(m.total>0 && static_cast<unsigned long long>(m.total)<=static_cast<unsigned long long>(std::numeric_limits<PetscInt>::max())
-          && target.first_local_index()==m.first && target.last_local_index()==m.last
-          && original.first_local_index()==m.first && original.last_local_index()==m.last);
-  for(unsigned e=finest._elementOffset[m.rank];e<finest._elementOffset[m.rank+1];++e)
-    if(finest.GetElementType(e)!=m.geom || finest.GetElementDofNumber(e,type)!=m.nd || finest.GetElementDofNumber(e,2)!=m.nd) ok=0;
+  const q1_detail::Layout l2(finest,type);
+  const unsigned rank=finest.processor_id();
+  const unsigned nd=finest.GetDimension()==2?9u:27u;
+  const unsigned geom=finest.GetDimension()==2?QUAD:HEX;
+  int ok=(l2.total>0 &&
+          target.first_local_index()==l2.first && target.last_local_index()==l2.last &&
+          original.first_local_index()==l2.first && original.last_local_index()==l2.last);
+  for(unsigned e=finest._elementOffset[rank];e<finest._elementOffset[rank+1];++e)
+    if(finest.GetElementType(e)!=geom || finest.GetElementDofNumber(e,type)!=nd ||
+       finest.GetElementDofNumber(e,0)!=(1u<<finest.GetDimension())) ok=0;
   if(!ReinitAllValid(ok)) throw std::runtime_error("Unsupported reinit mesh/ownership layout");
-  if(m.rank==0) std::cout<<"[ReinitVolumeRule] degree=10 points="<<m.fe->GetGaussPointNumber()<<'\n';
   auto multiplier=NumericVector::build(); multiplier->init(original);
-  {
-    ReinitLinearSystem system;
-    InitReinitSystem(m,system);
-    AssembleReinitEnrichment(m,original,target,o,axisymmetric,axisCoordinate,system);
-    SolveReinitSystem(m,system,"reinit_enrich_",*multiplier);
-  }
-  LimitReinitMultiplier(m,*multiplier);
+  ComputeQ1Multiplier(finest,original,target,*multiplier,o,axisymmetric,axisCoordinate);
   if(o.method==ReinitMethod::EnrichedNodal) {
-    std::vector<double> nodal(m.last-m.first);
-    for(unsigned i=m.first;i<m.last;++i) {
-      nodal[i-m.first]=original(i)*(*multiplier)(i);
-      if(!std::isfinite(nodal[i-m.first])) ok=0;
+    std::vector<double> nodal(l2.last-l2.first);
+    for(unsigned i=l2.first;i<l2.last;++i) {
+      nodal[i-l2.first]=original(i)*(*multiplier)(i);
+      if(!std::isfinite(nodal[i-l2.first]) ||
+         (original(i)>0.)!=(nodal[i-l2.first]>0.) ||
+         (original(i)<0.)!=(nodal[i-l2.first]<0.)) ok=0;
     }
-    if(!ReinitAllValid(ok)) throw std::runtime_error("Nonfinite nodal reinit product");
-    for(unsigned i=m.first;i<m.last;++i) target.set(i,nodal[i-m.first]);
+    if(!ReinitAllValid(ok)) throw std::runtime_error("Nonfinite nodal product or nodal sign change");
+    for(unsigned i=l2.first;i<l2.last;++i) target.set(i,nodal[i-l2.first]);
     target.close();
   } else {
+    ReinitMeshData m(finest,type);
     auto projected=NumericVector::build(); projected->init(original);
     ReinitLinearSystem system;
     InitReinitSystem(m,system);
@@ -455,8 +568,8 @@ inline void ReinitEnriched(MultiLevelSolution& sol, const std::string& psiName,
     target=*projected; target.close();
   }
   double elapsed=MPI_Wtime()-start, seconds=0.;
-  MPI_Allreduce(&elapsed,&seconds,1,MPI_DOUBLE,MPI_MAX,m.comm);
-  if(m.rank==0) std::cout<<"[Reinit] "<<ReinitMethodName(o.method)<<" seconds="<<seconds<<'\n';
+  MPI_Allreduce(&elapsed,&seconds,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
+  if(rank==0) std::cout<<"[Reinit] "<<ReinitMethodName(o.method)<<" seconds="<<seconds<<'\n';
 }
 
 // Complete reinitialization entry point: replaces the old four-line Reinit
@@ -469,7 +582,10 @@ inline void Reinitialize(MultiLevelSolution& sol,
                          BBoxToIel& bbox,
                          const ReinitOptions& options,
                          bool axisymmetric,
-                         double axisCoordinate) {
+                         double axisCoordinate,
+                         const std::vector<double>& xMin = {},
+                         const std::vector<double>& xMax = {},
+                         const bool projectionAudit = false) {
   try {
     const bool enriched = options.method != ReinitMethod::Geometric;
     std::unique_ptr<NumericVector> original;
@@ -482,11 +598,11 @@ inline void Reinitialize(MultiLevelSolution& sol,
       original->close();
     }
 
-    // Existing geometric reconstruction, unchanged for all three methods.
+    // Safeguarded geometric reconstruction shared by all three methods.
     {
       Reinit reinit(psiName, sol, mollifier);
       reinit.farFieldReinit(markers);
-      reinit.interfaceFieldReinit(bbox);
+      reinit.interfaceFieldReinit(bbox,xMin,xMax,projectionAudit);
       reinit.updateSolution();
     }
 
@@ -502,4 +618,4 @@ inline void Reinitialize(MultiLevelSolution& sol,
   }
 }
 
-} // namespace ex46_reinit
+} // namespace enriched_reinit

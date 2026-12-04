@@ -1,6 +1,8 @@
 #pragma once
 
 #include "TwoPhaseMarkerPoints.hpp"
+#include <algorithm>
+#include <limits>
 
 void RungeKutta4(std::vector<MyVector<double>> &X, MultiLevelSolution & mlSol, BBoxToIel & bbox, const std::vector<double> x_min, const std::vector<double> x_max, const std::vector<std::string> &velName, const unsigned vlevel, const double dt);
 
@@ -158,7 +160,27 @@ void ProjectSolution(MultiLevelSolution & mlSol0 /* marker receive */, MultiLeve
     }
   }
 
-  if(fabs(dt) > 1.0e-10) RungeKutta4(X1, mlSol0, bbox, x_min, x_max, vName, vLevel, dt);
+  if(fabs(dt) > 1.0e-10) {
+    // The sign-preservation argument requires actual wall invariance, not only
+    // a zero normal velocity at the arrival node. Check the real departure points.
+    std::vector<unsigned char> wallMask(X1[0].end()-X1[0].begin(),0);
+    std::vector<double> wallTol(dim);
+    for(unsigned d = 0; d < dim; ++d) wallTol[d] = 128.*std::numeric_limits<double>::epsilon()*std::max({std::abs(x_min[d]),std::abs(x_max[d]),x_max[d]-x_min[d]});
+    for(unsigned i = X1[0].begin(); i < X1[0].end(); ++i) for(unsigned d = 0; d < dim && d < 3; ++d) {
+      if(d < rk4MinFace.size() && rk4MinFace[d] != RK4FaceType::Open && std::abs(X1[d][i]-x_min[d]) <= wallTol[d]) wallMask[i-X1[0].begin()] |= 1u<<(2*d);
+      if(d < rk4MaxFace.size() && rk4MaxFace[d] != RK4FaceType::Open && std::abs(X1[d][i]-x_max[d]) <= wallTol[d]) wallMask[i-X1[0].begin()] |= 1u<<(2*d+1);
+    }
+    RungeKutta4(X1,mlSol0,bbox,x_min,x_max,vName,vLevel,dt);
+    for(unsigned i = X1[0].begin(); i < X1[0].end(); ++i) for(unsigned d = 0; d < dim && d < 3; ++d) for(unsigned s = 0; s < 2; ++s) {
+      if(!(wallMask[i-X1[0].begin()] & (1u<<(2*d+s)))) continue;
+      const double bound = s ? x_max[d] : x_min[d];
+      if(!std::isfinite(X1[d][i]) || std::abs(X1[d][i]-bound) > wallTol[d]) {
+        int rank; MPI_Comm_rank(MPI_COMM_WORLD,&rank);
+        std::cerr << std::setprecision(17) << "BOUNDARY DEPARTURE VIOLATION: rank=" << rank << ", dof=" << i << ", wall=" << 2*d+s << ", departure=" << X1[d][i] << ", bound=" << bound << std::endl;
+        MPI_Abort(MPI_COMM_WORLD,1);
+      }
+    }
+  }
 
   LevelMarkers l0;
   double useSol = 1.; // rather than solOld = 0.

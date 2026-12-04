@@ -37,9 +37,22 @@ LEVEL_OFFSET=2
 
 REINIT_METHOD="enriched-nodal"
 INTERPOLATION_AUDIT="${INTERPOLATION_AUDIT:-false}"
+BOUNDARY_AUDIT="${BOUNDARY_AUDIT:-false}"
+for audit_value in "${INTERPOLATION_AUDIT}" "${BOUNDARY_AUDIT}"; do
+  if [[ "${audit_value}" != "true" && "${audit_value}" != "false" ]]; then
+    echo "ERROR: INTERPOLATION_AUDIT and BOUNDARY_AUDIT must be true or false."
+    exit 1
+  fi
+done
 INTERPOLATION_OPTIONS=()
 if [[ "${INTERPOLATION_AUDIT}" == "true" ]]; then
   INTERPOLATION_OPTIONS+=(--interpolation-audit)
+fi
+BOUNDARY_SIGN_LIMITER="${BOUNDARY_SIGN_LIMITER:-on}"
+BOUNDARY_TRANSPORT_AUDIT_STEPS="${BOUNDARY_TRANSPORT_AUDIT_STEPS:-off}"
+BOUNDARY_TRANSPORT_OPTIONS=(--boundary-sign-limiter "${BOUNDARY_SIGN_LIMITER}" --boundary-transport-audit-steps "${BOUNDARY_TRANSPORT_AUDIT_STEPS}")
+if [[ "${BOUNDARY_AUDIT}" == "true" ]]; then
+  BOUNDARY_TRANSPORT_OPTIONS+=(--boundary-audit)
 fi
 
 # ------------------------------------------------------------
@@ -328,6 +341,9 @@ for uniform_levels in "${UNIFORM_LEVELS[@]}"; do
       echo "Options file       : ${OPTIONS_FILE}"
       echo "Reinit method      : ${REINIT_METHOD}"
       echo "Interpolation audit: ${INTERPOLATION_AUDIT}"
+      echo "Boundary sign limiter : ${BOUNDARY_SIGN_LIMITER}"
+      echo "Boundary snapshots    : ${BOUNDARY_AUDIT}"
+      echo "Boundary audit steps  : ${BOUNDARY_TRANSPORT_AUDIT_STEPS}"
       echo "============================================================"
       echo
 
@@ -351,6 +367,7 @@ for uniform_levels in "${UNIFORM_LEVELS[@]}"; do
         --nreinit "${NREINIT}" \
         --reinit-method "${REINIT_METHOD}" \
         "${INTERPOLATION_OPTIONS[@]}" \
+        "${BOUNDARY_TRANSPORT_OPTIONS[@]}" \
         --cut-detection boundary
 
       echo

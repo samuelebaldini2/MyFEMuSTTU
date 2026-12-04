@@ -53,6 +53,7 @@ using namespace femus;
 bool printdb = false;
 
 #include "../includeLS/Utils.hpp"
+#include "../includeLS/utils/TwoPhaseBoundaryTransport.hpp"
 #include "../includeLS/EnrichedReinit.hpp"
 
 std::vector<std::vector<std::vector < std::vector < std::pair < unsigned, double> > > > > PMatrix(6); //projection matrix between elements;
@@ -147,6 +148,9 @@ int main(int argc, char **argv) {
   //   ProfilerStart("profiling.prof");
 
   SimulationArgs args;
+  bool boundarySignLimiter = true;
+  bool boundarySnapshotAudit = false;
+  boundary_transport::AuditSchedule boundaryTransportAudit;
   enriched_reinit::ReinitOptions reinitOptions;
   TwoPhaseCutDetection() = CutFemLevelSetData::Detection::Boundary;
 
@@ -154,6 +158,21 @@ int main(int argc, char **argv) {
     for(int i = 1; i < argc; ++i) {
       if(enriched_reinit::ParseReinitOption(argc, argv, i, reinitOptions)) continue;
       const std::string option = argv[i];
+      if(option == "--boundary-sign-limiter") {
+        if(i+1 >= argc) throw std::invalid_argument("Missing --boundary-sign-limiter value.");
+        const std::string value = argv[++i];
+        if(value != "on" && value != "off") throw std::invalid_argument("--boundary-sign-limiter must be on or off.");
+        boundarySignLimiter = value == "on";
+        continue;
+      }
+      if(option == "--boundary-transport-audit-steps") {
+        if(i+1 >= argc) throw std::invalid_argument("Missing --boundary-transport-audit-steps value.");
+        boundaryTransportAudit = boundary_transport::ParseAuditSchedule(argv[++i]);
+        continue;
+      }
+      if(option == "--help" || option == "-h") std::cout << "  --boundary-sign-limiter on|off (default on)\n  --boundary-transport-audit-steps off|all|N[,N...] (default off)\n";
+      if(option == "--boundary-audit") { boundarySnapshotAudit = true; continue; }
+      if(option == "--help" || option == "-h") std::cout << "  --boundary-audit (write all boundary snapshots; default off)\n";
       if(option == "--interpolation-audit") { interpolationAudit = true; continue; }
       if(option == "--help" || option == "-h") std::cout << "  --interpolation-audit (print every interpolation audit)\n";
       if(option == "--cut-detection") {
@@ -474,7 +493,7 @@ int main(int argc, char **argv) {
 
       Boundary zero_bd;
 
-      const bool enableBoundaryAudit = true;
+      bool boundaryAuditStarted = false;
 
       const std::string boundaryAuditPrefix =
           "boundary_audit_LC" + std::to_string(levelC) +
@@ -487,7 +506,7 @@ int main(int argc, char **argv) {
           const std::string& stage,
           const bool reset = false) {
 
-        if(!enableBoundaryAudit) return;
+        if(!boundarySnapshotAudit && !boundaryTransportAudit.Enabled(step)) return;
 
         CheckBoundaryInterfaceGeneration(
             sol,
@@ -497,7 +516,8 @@ int main(int argc, char **argv) {
             step,
             stage,
             boundaryAuditPrefix,
-            reset);
+            reset || !boundaryAuditStarted);
+        boundaryAuditStarted = true;
       };
 
       InitLevelSet(mlSol0, psiName, psi);
@@ -1002,7 +1022,7 @@ int main(int argc, char **argv) {
         BoundaryAudit(*mlsol0, t, "BEFORE_REINIT");
 
         if(t % nReinit == 0) {
-          enriched_reinit::Reinitialize(*mlsol0,psiName,m,X0,bbox,reinitOptions,axisymmetric != 0,axisCoordinate);
+          enriched_reinit::Reinitialize(*mlsol0,psiName,m,X0,bbox,reinitOptions,axisymmetric != 0,axisCoordinate,x_min,x_max,interpolationAudit || boundaryTransportAudit.Enabled(t));
 
           BoundaryAudit(*mlsol0, t, "AFTER_REINIT");
 
@@ -1048,6 +1068,7 @@ int main(int argc, char **argv) {
 
         ProjectSolution(*mlsol0, *mlsol1, bbox, x_min, x_max, {psiName}, levelF, levelF, vName, levelC, zero_bd, -dt, time, period);
         BoundaryAudit(*mlsol1, t, "AFTER_TRANSPORT");
+        if(boundary_transport::AfterProjection(*mlsol0,*mlsol1,bbox,psiName,levelF,vName,levelC,x_min,x_max,-dt,t,boundarySignLimiter,boundaryTransportAudit.Enabled(t))) BoundaryAudit(*mlsol1,t,"AFTER_BOUNDARY_LIMITER");
         ProjectSolution(*mlsol0, *mlsol1, bbox, x_min, x_max, vName, levelC, levelC);
         ProjectSolution(*mlsol0, *mlsol1, bbox, x_min, x_max, pName, levelC, levelC);
         BoundaryAudit(

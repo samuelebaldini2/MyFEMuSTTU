@@ -10,6 +10,9 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <numeric>
+#include <limits>
+#include <utility>
 
 #include "MultiLevelSolution.hpp"
 
@@ -19,6 +22,7 @@
 #include "LevelMarkers.hpp"
 #include "Mollifier.hpp"
 #include "MyVector.hpp"
+#include "ReinitProjectionStep.hpp"
 
 using namespace femus;
 
@@ -70,7 +74,7 @@ class Reinit {
       // compute query points
       auto &xv = msh._topology->_Sol;
       auto &solVecR = solR._Sol[solIndex];
-      auto &solVecW = solW._Sol[solIndex];
+      auto &solVecW = solW._Sol[_mlSol1.GetIndex("Psi")];
       const unsigned offset = msh._elementOffset[my_rank];
       const unsigned offsetp1 = msh._elementOffset[my_rank + 1];
       const unsigned solOffset = msh._dofOffset[solType][my_rank];
@@ -349,260 +353,165 @@ class Reinit {
       // <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
     }
 
-    void interfaceFieldReinit(BBoxToIel &bbox) {
-      int my_rank, nprocs;
-      MPI_Comm_rank(MPI_COMM_WORLD, &my_rank);
-      MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
-
+    void interfaceFieldReinit(BBoxToIel &bbox, const std::vector<double>& xMin = {}, const std::vector<double>& xMax = {}, const bool audit = false) {
+      using namespace reinit_projection;
+      int rank;
+      MPI_Comm_rank(MPI_COMM_WORLD,&rank);
       MultiLevelMesh &mlMsh = *_mlSol.GetMultilevelMesh();
-      const unsigned level = mlMsh.GetNumberOfLevels() - 1u;
+      const unsigned level = mlMsh.GetNumberOfLevels()-1u;
       Mesh &msh = *mlMsh.GetLevel(level);
-      auto &xv = msh._topology->_Sol;
       const unsigned dim = msh.GetDimension();
-      Solution &solR = *_mlSol.GetLevel(level);
-      Solution &solW = *_mlSol1.GetLevel(level);
-      const unsigned mesh_proc = msh.processor_id();
-      if (mesh_proc != my_rank)
-        throw std::runtime_error("Mesh processor ID does not match MPI rank");
-
       const unsigned solIndex = _mlSol.GetIndex(_name.c_str());
       const unsigned solType = _mlSol.GetSolutionType(_name.c_str());
-      const unsigned xType = 2u;
-
-      // >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
-      // Extract nodes at max level
+      if(dim<1 || dim>3 || solType!=2 || bbox.GetLevel()>level || xMin.empty()!=xMax.empty() || (!xMin.empty() && (xMin.size()<dim || xMax.size()<dim))) throw std::runtime_error("Invalid Q2 reinit projection configuration");
+      if(!xMin.empty()) for(unsigned d=0;d<dim;++d) if(!std::isfinite(xMin[d]) || !std::isfinite(xMax[d]) || !(xMin[d]<xMax[d])) throw std::runtime_error("Invalid reinit box bounds");
+      auto &xv = msh._topology->_Sol;
+      auto &solVecR = _mlSol.GetLevel(level)->_Sol[solIndex];
+      auto &solVecW = _mlSol1.GetLevel(level)->_Sol[_mlSol1.GetIndex("Psi")];
+      bbox.SetMesh(mlMsh.GetLevel(bbox.GetLevel()));
+      const unsigned bboxLevels = level+1u-bbox.GetLevel();
+      const unsigned maxSteps=50, maxBacktracks=16;
+      const double absoluteTol=dim==2?1.e-8:1.e-6;
       std::vector<MyVector<double>> X1;
-      std::vector<unsigned> maxLevelDofOffset;
-      maxLevelDofOffset.clear();
-      maxLevelDofOffset.resize(nprocs);
-      const auto dof_pairs =
-        GetMaxLevelSolutionPoints(_mlSol, _name, X1, maxLevelDofOffset);
-      // <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
-
-      // this set associates the ith active index to the original local position
-      std::vector<unsigned> activeIds(maxLevelDofOffset[my_rank + 1] -
-                                      maxLevelDofOffset[my_rank]);
-      std::iota(activeIds.begin(), activeIds.end(), 0);
-
-      // here we save projection info
-      std::vector<std::vector<double>> converged_points;
-      std::vector<bool> converged_flag(
-        maxLevelDofOffset[my_rank + 1] - maxLevelDofOffset[my_rank], false);
-      converged_points.resize(dim);
-      for (int idim = 0; idim < dim; idim++)
-        converged_points[idim].resize(maxLevelDofOffset[my_rank + 1] -
-                                      maxLevelDofOffset[my_rank]);
-
-      const unsigned nLevels = mlMsh.GetNumberOfLevels();
-      const unsigned bboxLevels = nLevels - bbox.GetLevel();
-      const unsigned level0 = nLevels - 1u;
-
-      Mesh &msh0 = *mlMsh.GetLevel(level0);
-      Solution &sol0 = *_mlSol.GetLevel(level0);
-
-      const unsigned solIndex0 = _mlSol.GetIndex(_name.c_str());
-      const unsigned solType0 = _mlSol.GetSolutionType(_name.c_str());
-
-      auto &solVecR = solR._Sol[solIndex0];
-      auto &solVecW = solW._Sol[solIndex0];
-
-      // >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
-      // Projection loop
-      int it = 0;
-      int max_it = 50;
-      double tol = (dim == 2) ? 1.e-8 : 1.e-6;
-      while (it++ < max_it) {
-
-        // >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
-        // Inverse mapping of the X1 ste of active points
+      std::vector<unsigned> offsets;
+      const auto dofPairs=GetMaxLevelSolutionPoints(_mlSol,_name,X1,offsets);
+      struct State {
+        Point base={{0.,0.,0.}}, full={{0.,0.,0.}};
+        double residual=0., fraction=1.;
+        unsigned steps=0, backtracks=0;
+        bool pending=false;
+      };
+      std::vector<State> states(dofPairs.size());
+      std::vector<std::pair<unsigned,double>> updates;
+      std::vector<unsigned> activeIds(dofPairs.size());
+      std::iota(activeIds.begin(),activeIds.end(),0u);
+      // counts: initial, converged, improved distance, localization/nonfinite
+      // fallback, stalled gradient/step, line-search failure, iteration limit,
+      // backtracking trials, localization trial failures, nonfinite trial failures.
+      unsigned long long counts[10]={}, totals[10]={};
+      counts[0]=activeIds.size();
+      unsigned long long globalActive=0, localActive=activeIds.size();
+      MPI_Allreduce(&localActive,&globalActive,1,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
+      unsigned iteration=0;
+      while(globalActive) {
+        ++iteration;
         LevelMarkers l0;
         std::vector<LevelMarkers> lX(bboxLevels);
-
-        bbox.GetInverseMappingOnCoarseLevel(X1, l0, lX[0]);
-        for (unsigned k = 1; k < bboxLevels; ++k) {
-          bbox.Project(mlMsh, lX[k - 1], lX[k]);
-        }
-        // <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
-
-        LevelMarkers &lTop = lX.back();
-
-        std::vector<MyVector<double>> &Xi = lTop.GetLocalCoordinates();
-        MyVector<unsigned> &Iel = lTop.GetElements();
-
-        std::vector<double> psiLocal;
-        std::vector<std::vector<double>> pointLocal;
-        psiLocal.resize(Iel.end() - Iel.begin(), 0.0);
-        pointLocal.resize(dim);
-        for (int idim = 0; idim < dim; idim++)
-          pointLocal[idim].resize(Iel.end() - Iel.begin(), 0.0);
-
-        std::vector<double> xi(dim);
-        std::vector<double> phi;
-        std::vector<double> dphi;
-
-        // >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
-        // Compute the iterative projection for each active point
-        for (unsigned ip = Iel.begin(); ip < Iel.end(); ++ip) {
-
-          const unsigned iel = Iel[ip];
-          short unsigned ielType = msh0.GetElementType(iel);
-
-          for (unsigned k = 0; k < dim; ++k) {
-            xi[k] = Xi[k][ip];
+        bbox.GetInverseMappingOnCoarseLevel(X1,l0,lX[0]);
+        for(unsigned k=1;k<bboxLevels;++k) bbox.Project(mlMsh,lX[k-1],lX[k]);
+        LevelMarkers &top=lX.back();
+        auto &Xi=top.GetLocalCoordinates();
+        auto &Iel=top.GetElements();
+        // psi, residual tolerance, reconstructed point, proposed trial, h.
+        const unsigned nFields=3+2*dim;
+        std::vector<std::vector<double>> fields(nFields,std::vector<double>(Iel.end()-Iel.begin(),std::numeric_limits<double>::quiet_NaN()));
+        std::vector<double> xi(dim),phi,dphi;
+        for(unsigned ip=Iel.begin();ip<Iel.end();++ip) {
+          const unsigned e=Iel[ip], n=msh.GetElementDofNumber(e,solType), jlocal=ip-Iel.begin();
+          const unsigned geom=msh.GetElementType(e);
+          if(n!=msh.GetElementDofNumber(e,2)) throw std::runtime_error("Inconsistent reinit geometry and Q2 basis");
+          std::vector<std::vector<double>> coord(dim,std::vector<double>(n));
+          std::vector<double> nodal(n);
+          double scale=0., h=std::numeric_limits<double>::max();
+          bool valid=true;
+          for(unsigned d=0;d<dim;++d) { xi[d]=Xi[d][ip]; valid=valid&&std::isfinite(xi[d]); }
+          for(unsigned j=0;j<n;++j) {
+            nodal[j]=(*solVecR)(msh.GetSolutionDof(j,e,solType));
+            valid=valid&&std::isfinite(nodal[j]); scale=std::max(scale,std::abs(nodal[j]));
+            const unsigned xdof=msh.GetSolutionDof(j,e,2);
+            for(unsigned d=0;d<dim;++d) { coord[d][j]=(*xv[d])(xdof); valid=valid&&std::isfinite(coord[d][j]); }
           }
-
-          const unsigned nDof = msh0.GetElementDofNumber(iel, solType0);
-
-          std::vector<std::vector<double>> iel_coord;
-          iel_coord.resize(dim);
-          for (int idim = 0; idim < dim; idim++) {
-            iel_coord[idim].resize(nDof);
-            for (unsigned j = 0; j < nDof; ++j) {
-              const unsigned xdof = msh.GetSolutionDof(j, iel, xType);
-              iel_coord[idim][j] = (*xv[idim])(xdof);
-            }
+          if(!valid) continue;
+          for(unsigned d=0;d<dim;++d) { const auto mm=std::minmax_element(coord[d].begin(),coord[d].end()); h=std::min(h,*mm.second-*mm.first); }
+          if(!(h>0.) || !std::isfinite(h)) continue;
+          phi.assign(n,0.); dphi.assign(n*dim,0.);
+          double weight=0.;
+          _el_proj[geom]->fem().Jacobian(coord,xi,weight,phi,dphi);
+          if(!std::isfinite(weight) || weight<=0. || phi.size()!=n || dphi.size()!=n*dim) continue;
+          double value=0.; Point gradient={{0.,0.,0.}}, point={{0.,0.,0.}}, trial;
+          for(unsigned j=0;j<n;++j) {
+            value+=phi[j]*nodal[j];
+            for(unsigned d=0;d<dim;++d) { gradient[d]+=dphi[j*dim+d]*nodal[j]; point[d]+=phi[j]*coord[d][j]; }
           }
-
-          dphi.resize(nDof * dim, 0.0);
-          phi.resize(nDof, 0.0);
-
-          double weight;
-          _el_proj[ielType]->fem().Jacobian(iel_coord, xi, weight, phi, dphi);
-
-          double value = 0.0;
-          std::vector<double> grad(dim, 0.0);
-          std::vector<double> point(dim, 0.0);
-          for (unsigned j = 0; j < nDof; ++j) {
-            const unsigned solDof = msh.GetSolutionDof(j, iel, solType);
-            const unsigned xdof = msh.GetSolutionDof(j, iel, xType);
-            value += phi[j] * (*solVecR)(solDof);
-            for (int idim = 0; idim < dim; idim++) {
-              grad[idim] += dphi[j * dim + idim] * (*solVecR)(solDof);
-              point[idim] += phi[j] * (*xv[idim])(xdof);
-            }
+          if(!std::isfinite(value) || !Inside(point,dim,xMin,xMax)) continue;
+          if(!MakeTrial(point,gradient,value,scale,h,dim,xMin,xMax,trial)) trial=point;
+          fields[0][jlocal]=value;
+          fields[1][jlocal]=ResidualTolerance(scale,absoluteTol);
+          fields[2+2*dim][jlocal]=h;
+          for(unsigned d=0;d<dim;++d) { fields[2+d][jlocal]=point[d]; fields[2+dim+d][jlocal]=trial[d]; }
+        }
+        top.GetFields().resize(nFields);
+        for(unsigned j=0;j<nFields;++j) top.GetFields()[j].buildFromLocal(fields[j]);
+        std::vector<std::vector<double>> received,sent;
+        for(int l=static_cast<int>(bboxLevels)-1;l>=1;--l) {
+          lX[l].RebuildLocalFromField(received,nFields,true);
+          lX[l-1].SendLocalField(received,sent);
+          lX[l-1].RebuildFieldFromLocal(sent,nFields,true);
+        }
+        lX[0].RebuildLocalFromField(received,nFields,true);
+        l0.SendLocalField(received,sent);
+        l0.RebuildFieldFromLocal(sent,nFields,true);
+        const auto &data=l0.GetFields();
+        const auto &inside=l0.GetPointInsideDomain();
+        std::vector<unsigned> nextIds;
+        std::vector<std::vector<double>> next(dim);
+        for(unsigned i=X1[0].begin();i<X1[0].end();++i) {
+          const unsigned p=i-X1[0].begin(), id=activeIds[p];
+          auto &state=states[id];
+          Point current={{0.,0.,0.}}, mapped={{0.,0.,0.}}, trial={{0.,0.,0.}};
+          for(unsigned d=0;d<dim;++d) current[d]=X1[d][i];
+          const double value=data[0][i], tolerance=data[1][i], h=data[2+2*dim][i];
+          bool valid=inside[p] && std::isfinite(value) && std::isfinite(tolerance) && tolerance>=0. && std::isfinite(h) && h>0. && Inside(current,dim,xMin,xMax);
+          for(unsigned d=0;d<dim;++d) {
+            mapped[d]=data[2+d][i]; trial[d]=data[2+dim+d][i];
+            const double scale=std::max(h,std::abs(current[d]));
+            valid=valid&&std::isfinite(mapped[d])&&std::abs(mapped[d]-current[d])<=1.e-12*scale;
           }
-
-          double grad_norm = 0;
-          for (int idim = 0; idim < dim; idim++)
-            grad_norm += grad[idim] * grad[idim];
-
-          psiLocal[ip - Iel.begin()] = value;
-          for (int idim = 0; idim < dim; idim++)
-            pointLocal[idim][ip - Iel.begin()] =
-              point[idim] - value * grad[idim] / grad_norm;
-        }
-        // <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
-
-        lTop.GetFields().resize(dim + 1);
-        lTop.GetFields()[0].buildFromLocal(psiLocal);
-        for (int idim = 0; idim < dim; idim++)
-          lTop.GetFields()[idim + 1].buildFromLocal(pointLocal[idim]);
-
-        // >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
-        // Project backward through marker hierarchy
-        std::vector<std::vector<double>> Wfield_r;
-        std::vector<std::vector<double>> Wfield_s;
-
-        const unsigned nFields = dim + 1;
-        const bool backward = true;
-
-        for (int l = static_cast<int>(bboxLevels) - 1; l >= 1; --l) {
-          lX[l].RebuildLocalFromField(Wfield_r, nFields, backward);
-          lX[l - 1].SendLocalField(Wfield_r, Wfield_s);
-          lX[l - 1].RebuildFieldFromLocal(Wfield_s, nFields, backward);
-        }
-
-        lX[0].RebuildLocalFromField(Wfield_r, nFields, backward);
-        l0.SendLocalField(Wfield_r, Wfield_s);
-        l0.RebuildFieldFromLocal(Wfield_s, nFields, backward);
-        // <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
-
-        const MyVector<double> &psiProjected = l0.GetFields()[0];
-        const std::vector<MyVector<double>> &pointsProjected =
-                                           (dim == 2)
-                                           ? std::vector<MyVector<double>>(
-        {l0.GetFields()[1], l0.GetFields()[2]})
-          : std::vector<MyVector<double>>(
-        {l0.GetFields()[1], l0.GetFields()[2], l0.GetFields()[3]});
-
-        const std::vector<bool> &isInsideDomain = l0.GetPointInsideDomain();
-
-        // >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
-        // Check for convergence and update active points
-        std::vector<unsigned> oldIds;
-        std::vector<unsigned> activeIds_tmp;
-        unsigned offset = psiProjected.begin();
-        for (unsigned i = psiProjected.begin(); i < psiProjected.end(); ++i) {
-          const double value = psiProjected[i];
-          if (isInsideDomain[i - offset]) {
-            if (fabs(value) > tol) {
-              oldIds.push_back(i);
-              activeIds_tmp.push_back(activeIds[i - psiProjected.begin()]);
-            }
-            else {
-              converged_flag[activeIds[i - psiProjected.begin()]] = true;
-              for (int idim = 0; idim < dim; idim++)
-                converged_points[idim][activeIds[i - psiProjected.begin()]] =
-                  pointsProjected[idim][i];
-            }
+          if(!inside[p]) ++counts[8]; else if(!valid) ++counts[9];
+          const double residual=std::abs(value);
+          const bool root=valid && residual<=tolerance;
+          auto queue=[&](const Point& x) { nextIds.push_back(id); for(unsigned d=0;d<dim;++d) next[d].push_back(x[d]); };
+          if(state.pending && (!valid || (!root && !(residual<state.residual)))) {
+            if(state.backtracks>=maxBacktracks) { ++counts[5]; continue; }
+            state.fraction*=0.5; ++state.backtracks;
+            const Point retry=Backtrack(state.base,state.full,state.fraction,dim);
+            if(!Inside(retry,dim,xMin,xMax) || !Different(retry,state.base,dim)) { ++counts[5]; continue; }
+            ++counts[7]; queue(retry); continue;
           }
+          if(!valid) { ++counts[3]; continue; }
+          if(state.pending) { ++state.steps; state.pending=false; }
+          if(root) {
+            // Store the evaluated point, never the unevaluated Newton proposal.
+            double distance=0.;
+            for(unsigned d=0;d<dim;++d) distance=std::hypot(distance,current[d]-(*xv[d])(dofPairs[id].first));
+            const unsigned dof=dofPairs[id].second;
+            const double original=(*solVecR)(dof), markerDistance=std::abs((*solVecW)(dof));
+            ++counts[1];
+            // Do not introduce a zero DOF merely because a nonzero residual
+            // at the initial node satisfies the stopping tolerance.
+            if(std::isfinite(distance) && distance<markerDistance && (distance>0. || original==0.)) {
+              updates.emplace_back(dof,original>0.?distance:-distance); ++counts[2];
+            }
+            continue;
+          }
+          if(state.steps>=maxSteps) { ++counts[6]; continue; }
+          // A no-step sentinel is returned as the mapped point. Compare with
+          // that point rather than mistaking reconstruction roundoff for motion.
+          if(!Inside(trial,dim,xMin,xMax) || !Different(trial,mapped,dim) || !Different(trial,current,dim)) { ++counts[4]; continue; }
+          state.base=current; state.full=trial; state.residual=residual; state.fraction=1.; state.backtracks=0; state.pending=true;
+          queue(trial);
         }
-        std::swap(activeIds, activeIds_tmp);
-
-        int nLocal = oldIds.size();
-        int nGlobal = 0.0;
-
-        MPI_Allreduce(&nLocal, &nGlobal, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-
-        std::cout << "[Reinit] projection step: " << it
-                  << " - Active dofs: " << nGlobal << std::endl;
-
-        if (nGlobal == 0) {
-          std::cout << "[Reinit] projection converged in " << it << " iterations"
-                    << std::endl;
-          break;
-        }
-
-        std::vector<std::vector<double>> Xloc_tmp(dim);
-        for (unsigned k = 0; k < dim; k++)
-          Xloc_tmp[k].reserve(nLocal);
-
-        for (const unsigned i : oldIds) {
-          for (unsigned k = 0; k < dim; k++)
-            Xloc_tmp[k].push_back(pointsProjected[k][i]);
-        }
-
-        std::vector<MyVector<double>> X_tmp;
-        X_tmp.resize(dim);
-        for (unsigned k = 0; k < dim; ++k)
-          X_tmp[k].buildFromLocal(Xloc_tmp[k]);
-
-        std::swap(X_tmp, X1);
-        // <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+        activeIds.swap(nextIds);
+        localActive=activeIds.size();
+        MPI_Allreduce(&localActive,&globalActive,1,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
+        if(audit && !rank) std::cout << "[ReinitProjection] evaluation=" << iteration << " active=" << globalActive << std::endl;
+        if(!globalActive) break;
+        for(unsigned d=0;d<dim;++d) X1[d].buildFromLocal(next[d]);
       }
-      // <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
-
-      // >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
-      // Set converged values
-      for (int i = 0; i < converged_flag.size(); i++) {
-        if (converged_flag[i]) {
-          unsigned xdof = dof_pairs[i].first;
-          unsigned soldof = dof_pairs[i].second;
-
-          double sign = ((*solVecR)(soldof) > 0.) ? 1. : -1.;
-
-          double dist = 0.;
-          for (int idim = 0; idim < dim; idim++)
-            dist += ((*xv[idim])(xdof) - converged_points[idim][i]) *
-                    ((*xv[idim])(xdof) - converged_points[idim][i]);
-
-          dist = sqrt(dist);
-
-          if (dist < fabs((*solVecW)(soldof)))
-            solVecW->set(soldof, dist * sign);
-        }
-      }
-      // <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+      for(const auto& update : updates) solVecW->set(update.first,update.second);
+      solVecW->close();
+      MPI_Allreduce(counts,totals,10,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
+      if(!rank) std::cout << "[ReinitProjection] initial=" << totals[0] << " converged=" << totals[1] << " improved_marker_distance=" << totals[2] << " fallback_invalid=" << totals[3] << " fallback_stalled=" << totals[4] << " fallback_line_search=" << totals[5] << " fallback_iteration_limit=" << totals[6] << " backtracks=" << totals[7] << " localization_trial_failures=" << totals[8] << " invalid_trial_evaluations=" << totals[9] << " evaluations=" << iteration << std::endl;
     }
 
     std::vector<std::pair<unsigned, unsigned>>
@@ -702,7 +611,7 @@ class Reinit {
       const unsigned solType = _mlSol.GetSolutionType(_name.c_str());
 
       auto &solVecR = solR._Sol[solIndex];
-      auto &solVecW = solW._Sol[solIndex];
+      auto &solVecW = solW._Sol[_mlSol1.GetIndex("Psi")];
 
       const unsigned solOffset = msh._dofOffset[solType][my_rank];
       const unsigned solOffsetp1 = msh._dofOffset[solType][my_rank + 1];

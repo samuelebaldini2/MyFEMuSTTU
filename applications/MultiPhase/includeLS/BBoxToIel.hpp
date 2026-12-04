@@ -5,9 +5,13 @@
 #include <iostream>
 #include <stdexcept>
 #include <vector>
+#include <algorithm>
+#include <limits>
+#include <iomanip>
 
 #include "LevelMarkers.hpp"
 #include "PolynomialBases.hpp"
+#include "CutFemLevelSetData.hpp"
 
 class BBoxToIel {
   public:
@@ -15,7 +19,10 @@ class BBoxToIel {
               const unsigned nPartition)
       : _msh(mlMsh.GetLevel(level)), _dim(_msh->GetDimension()), _level(level),
         _iproc(_msh->processor_id()), _nprocs(_msh->n_processors()) {
+      ReloadGeometry(nPartition);
+    }
 
+    void ReloadGeometry(const unsigned nPartition) {
       _aPall.clear();
       const unsigned offset = _msh->_elementOffset[_iproc];
       const unsigned offsetp1 = _msh->_elementOffset[_iproc + 1];
@@ -55,6 +62,7 @@ class BBoxToIel {
     }
 
     void Build(const unsigned nPartition) {
+      _nPartition = nPartition;
       if (nPartition == 0u) {
         throw std::runtime_error("BBoxToIel::Build: nPartition must be > 0");
       }
@@ -80,18 +88,18 @@ class BBoxToIel {
       _hBox.assign(_dim, 0.0);
       _N.assign(_dim, 0u);
       _bboxToIel.clear();
-
-      if (offset == offsetp1) {
-        return;
-      }
+      _xi.clear();
+      _elementMin.assign(offsetp1-offset,std::vector<double>(_dim));
+      _elementMax.assign(offsetp1-offset,std::vector<double>(_dim));
 
       std::vector<double> hCellMin(_dim, DBL_MAX);
       std::vector<double> xMinIel(_dim, 0.0);
       std::vector<double> xMaxIel(_dim, 0.0);
 
-      // First pass: local partition bounding box and minimum local size
       for (unsigned iel = offset; iel < offsetp1; ++iel) {
-        GetElementBoundingBox(_xAll[iel - offset], xMinIel, xMaxIel);
+        GetElementBoundingBox(iel,xMinIel,xMaxIel);
+        _elementMin[iel-offset] = xMinIel;
+        _elementMax[iel-offset] = xMaxIel;
 
         for (unsigned k = 0; k < _dim; ++k) {
           if (_xMin[_iproc][k] > xMinIel[k])
@@ -105,16 +113,10 @@ class BBoxToIel {
         }
       }
 
-      MPI_Allgather(_xMin[_iproc], _dim, MPI_DOUBLE, _xMinMemory.data(), _dim,
-                    MPI_DOUBLE, MPI_COMM_WORLD);
-
-      MPI_Allgather(_xMax[_iproc], _dim, MPI_DOUBLE, _xMaxMemory.data(), _dim,
-                    MPI_DOUBLE, MPI_COMM_WORLD);
-
       static constexpr double PaddingFactor = 0.1;
       static constexpr double EpsFactor = 1.e-12;
 
-      for (unsigned k = 0; k < _dim; ++k) {
+      for (unsigned k = 0; k < _dim && offset != offsetp1; ++k) {
         if (hCellMin[k] <= 0.0) {
           throw std::runtime_error(
             "BBoxToIel::Build: nonpositive local element size");
@@ -134,6 +136,10 @@ class BBoxToIel {
           (_xMax[_iproc][k] - _xMin[_iproc][k]) / static_cast<double>(_N[k]);
       }
 
+      MPI_Allgather(MPI_IN_PLACE,0,MPI_DOUBLE,_xMinMemory.data(),_dim,MPI_DOUBLE,MPI_COMM_WORLD);
+      MPI_Allgather(MPI_IN_PLACE,0,MPI_DOUBLE,_xMaxMemory.data(),_dim,MPI_DOUBLE,MPI_COMM_WORLD);
+      if(offset == offsetp1) return;
+
       const unsigned nBoxElem = GetNumberOfBoxElements();
       _bboxToIel.clear();
       _bboxToIel.resize(nBoxElem);
@@ -152,7 +158,8 @@ class BBoxToIel {
 
       // Second pass: element -> candidate BBox cells
       for (unsigned iel = offset; iel < offsetp1; ++iel) {
-        GetElementBoundingBox(_xAll[iel - offset], xMinIel, xMaxIel);
+        xMinIel = _elementMin[iel-offset];
+        xMaxIel = _elementMax[iel-offset];
 
         for (unsigned k = 0; k < _dim; ++k) {
           int ikMin = static_cast<int>(
@@ -374,7 +381,10 @@ class BBoxToIel {
     }
 
     void SetMesh(Mesh *msh) {
+      if(msh == _msh) return;
+      if(!msh || msh->GetDimension() != _dim || msh->processor_id() != _iproc || msh->n_processors() != _nprocs) throw std::runtime_error("BBoxToIel::SetMesh: incompatible mesh");
       _msh = msh;
+      ReloadGeometry(_nPartition);
     }
 
   private:
@@ -427,27 +437,51 @@ class BBoxToIel {
       }
     }
 
-    void GetElementBoundingBox(const std::vector<std::vector<double>> &xv,
-                               std::vector<double> &xMinIel,
-                               std::vector<double> &xMaxIel) const {
-      if (xv.size() != _dim) {
-        throw std::runtime_error(
-          "BBoxToIel::GetElementBoundingBox: wrong dimension");
+    void GetElementBoundingBox(const unsigned iel, std::vector<double>& xMinIel, std::vector<double>& xMaxIel) const {
+      const auto& xv = _xAll[iel-_msh->_elementOffset[_iproc]];
+      const auto geom = static_cast<GeomElType>(_msh->GetElementType(iel));
+      for(unsigned d = 0; d < _dim; ++d) {
+        const CutFemLevelSetData coordinate(geom,xv[d],0);
+        const auto bounds = coordinate.GetBounds();
+        const double lower = static_cast<double>(bounds[0]), upper = static_cast<double>(bounds[1]);
+        const double scale = std::max(std::abs(lower),std::abs(upper));
+        const double pad = 64.*std::numeric_limits<double>::epsilon()*scale;
+        xMinIel[d] = std::nextafter(lower-pad,-std::numeric_limits<double>::infinity());
+        xMaxIel[d] = std::nextafter(upper+pad,std::numeric_limits<double>::infinity());
       }
-      for (unsigned k = 0; k < _dim; ++k) {
-        if (xv[k].empty()) {
-          throw std::runtime_error(
-            "BBoxToIel::GetElementBoundingBox: empty coordinate list");
+    }
+
+    bool NormalizeReference(const unsigned geom, std::vector<double>& xi) const {
+      if(!isInsideReference(geom,xi)) return false;
+      const unsigned simplex = geom == TET ? 3U : (geom == TRI || geom == WEDGE ? 2U : 0U);
+      double sum = 0.;
+      for(unsigned d = 0; d < simplex; ++d) { xi[d] = std::max(0.,xi[d]); sum += xi[d]; }
+      if(sum > 1.) for(unsigned d = 0; d < simplex; ++d) xi[d] /= sum;
+      for(unsigned d = simplex; d < xi.size(); ++d) xi[d] = std::max(-1.,std::min(1.,xi[d]));
+      return true;
+    }
+
+    double MapPhysicalPoint(const Mesh& mesh, const unsigned iel, const std::vector<double>& xi, std::vector<double>& physical, std::vector<double>& phi) const {
+      const unsigned geom = mesh.GetElementType(iel), n = mesh.GetElementDofNumber(iel,2);
+      phi.resize(n);
+      mesh._finiteElement[geom][2]->GetPhi(phi,xi);
+      physical.resize(_dim);
+      double scale = 0.;
+      for(unsigned d = 0; d < _dim; ++d) {
+        long double value = 0.L;
+        for(unsigned j = 0; j < n; ++j) {
+          const double node = (*mesh._topology->_Sol[d])(mesh.GetSolutionDof(j,iel,2));
+          value += static_cast<long double>(phi[j])*node;
+          scale = std::max(scale,std::abs(node));
         }
-        xMinIel[k] = xMaxIel[k] = xv[k][0];
-        for (unsigned i = 1; i < xv[k].size(); ++i) {
-          const double xval = xv[k][i];
-          if (xMinIel[k] > xval)
-            xMinIel[k] = xval;
-          if (xMaxIel[k] < xval)
-            xMaxIel[k] = xval;
-        }
+        physical[d] = static_cast<double>(value);
       }
+      return std::max(scale,std::numeric_limits<double>::min());
+    }
+
+    bool PhysicalMatch(const std::vector<double>& a, const std::vector<double>& b, const double scale) const {
+      for(unsigned d = 0; d < _dim; ++d) if(!std::isfinite(a[d]) || !std::isfinite(b[d]) || std::abs(a[d]-b[d]) > 1.e-12*std::max(scale,std::abs(b[d]))) return false;
+      return true;
     }
 
     // ------------------------------
@@ -455,6 +489,8 @@ class BBoxToIel {
     // ------------------------------
     bool isInsideReference(unsigned elType, const std::vector<double> &xi) const {
       const unsigned d = static_cast<unsigned>(xi.size());
+      if(d != _dim) return false;
+      for(double v : xi) if(!std::isfinite(v)) return false;
 
       // Box elements: [-1,1]^dim
       if (elType == static_cast<unsigned>(HEX) ||
@@ -531,6 +567,8 @@ class BBoxToIel {
     const unsigned _level;
     const unsigned _iproc;
     const unsigned _nprocs;
+    unsigned _nPartition = 0;
+    std::vector<std::vector<double>> _elementMin, _elementMax;
 
     std::vector<std::vector<std::vector<std::vector<double>>>>
     _aPall; // [e][3][...][...][...]
@@ -602,7 +640,7 @@ void BBoxToIel::GetInverseMappingOnCoarseLevel(std::vector<MyVector<double>> &X,
     for (unsigned j = 0; j < _nprocs; j++) {
       bool insideBB = true;
       for (unsigned k = 0; k < _dim; k++) {
-        if (X[k][i] < _xMin[j][k] || X[k][i] > _xMax[j][k]) {
+        if (!std::isfinite(X[k][i]) || X[k][i] < _xMin[j][k] || X[k][i] > _xMax[j][k]) {
           insideBB = false;
           break;
         }
@@ -714,33 +752,33 @@ void BBoxToIel::GetInverseMappingOnCoarseLevel(std::vector<MyVector<double>> &X,
           ik = static_cast<int>(_N[k]) - 1;
         idx[k] = static_cast<unsigned>(ik);
       }
-      unsigned ibox = Flatten(idx);
-      for (unsigned j = 0; j < _bboxToIel[ibox].size(); ++j) {
-        const unsigned jel = _bboxToIel[ibox][j];
-        short unsigned elType = _msh->GetElementType(jel);
-
-        assert(jel >= offset);
-        assert(jel - offset < _xAll.size());
-        assert(jel - offset < _aPall.size());
-
-        if (j != 0 || _xi[ibox].size() == 0) {
-          GetClosestPointInReferenceElement(_xAll[jel - offset], x, elType, xi);
-        }
-        else
-          xi = _xi[ibox];
-        bool ok = GetInverseMapping_fast(2u, elType, _aPall[jel - offset], x,
-                                         xi, 100u, _phi, _gradPhi);
-        if (ok) {
-          ok = isInsideReference(elType, xi);
-          if (ok) {
-            for (unsigned k = 0; k < _dim; k++) {
-              YiLocal[k].push_back(xi[k]);
-            }
-            YIelLocal.push_back(jel);
-            ZisInside_r[jproc][i] = 1u;
-            map_r[jproc][i] = YIelLocal.size() - 1u;
-            break;
-          }
+      const unsigned ibox = Flatten(idx);
+      std::vector<double> physical, phiGeometry;
+      auto tryElement = [&](const unsigned jel, const bool useCache) {
+        const unsigned local = jel-offset;
+        for(unsigned d = 0; d < _dim; ++d) if(x[d] < _elementMin[local][d] || x[d] > _elementMax[local][d]) return false;
+        short unsigned geom = _msh->GetElementType(jel);
+        auto valid = [&]() {
+          if(!GetInverseMapping_fast(2u,geom,_aPall[local],x,xi,100u,_phi,_gradPhi) || !NormalizeReference(geom,xi)) return false;
+          const double scale = MapPhysicalPoint(*_msh,jel,xi,physical,phiGeometry);
+          return PhysicalMatch(physical,x,scale);
+        };
+        bool ok = false;
+        if(useCache && !_xi[ibox].empty()) { xi = _xi[ibox]; ok = valid(); }
+        if(!ok) { GetClosestPointInReferenceElement(_xAll[local],x,geom,xi); ok = valid(); }
+        if(!ok) return false;
+        for(unsigned d = 0; d < _dim; ++d) YiLocal[d].push_back(xi[d]);
+        YIelLocal.push_back(jel);
+        ZisInside_r[jproc][i] = 1u;
+        map_r[jproc][i] = YIelLocal.size()-1u;
+        return true;
+      };
+      const auto& candidates = _bboxToIel[ibox];
+      for(unsigned j = 0; j < candidates.size(); ++j) if(tryElement(candidates[j],j == 0)) break;
+      if(!ZisInside_r[jproc][i]) {
+        for(unsigned j = 0; j < _xAll.size(); ++j) {
+          const unsigned jel = offset+j;
+          if(std::find(candidates.begin(),candidates.end(),jel) == candidates.end() && tryElement(jel,false)) break;
         }
       }
     }
@@ -779,6 +817,8 @@ void BBoxToIel::GetInverseMappingOnCoarseLevel(std::vector<MyVector<double>> &X,
 
   std::vector<bool> &ZisInside = lX.GetPointInsideDomain();
   ZisInside.assign(nPoints, false);
+  std::vector<unsigned> routed(nPoints,0u);
+  for(unsigned p = 0; p < _nprocs; ++p) for(unsigned j : map_s[p]) ++routed[j];
   for (unsigned kproc = 0; kproc < _nprocs; ++kproc) {
     for (unsigned i = 0; i < ZisInside_s[kproc].size(); ++i) {
       unsigned idx = map_s[kproc][i];
@@ -787,6 +827,13 @@ void BBoxToIel::GetInverseMappingOnCoarseLevel(std::vector<MyVector<double>> &X,
     }
   }
 
+  static unsigned reported = 0;
+  for(unsigned i = 0; i < nPoints; ++i) if(!ZisInside[i] && reported < 12) {
+    ++reported;
+    std::cerr << std::scientific << std::setprecision(17) << "BBOX LOCALIZATION FAILURE, rank = " << _iproc << ", point = " << X[0].begin()+i << ", routed ranks = " << routed[i];
+    for(unsigned d = 0; d < _dim; ++d) std::cerr << ", x[" << d << "] = " << X[d][X[d].begin()+i];
+    std::cerr << std::endl;
+  }
   for (unsigned kproc = 0; kproc < _nprocs; ++kproc) {
     for (unsigned i = 0; i < ZisInside_s[kproc].size(); ++i) {
       if (ZisInside_s[kproc][i] == 0)
@@ -860,7 +907,7 @@ void BBoxToIel::Project(const MultiLevelMesh &_mlMsh, LevelMarkers &lX,
   const unsigned PWCtype = 3u; // PieceWiseConstant fem type enumerator
 
   std::vector<double> xi(_dim);
-  std::vector<double> yi(_dim);
+  std::vector<double> yi(_dim), parentPhysical(_dim), phiGeometry;
   unsigned childIndex;
   for (unsigned i = Xi[0].begin(); i < Xi[0].end(); i++) {
     for (unsigned k = 0; k < _dim; k++) {
@@ -868,6 +915,8 @@ void BBoxToIel::Project(const MultiLevelMesh &_mlMsh, LevelMarkers &lX,
     }
     unsigned xiel = XIel[i];
     const unsigned ielType = mshX->GetElementType(xiel);
+    if(!NormalizeReference(ielType,xi)) { std::cerr << "Invalid parent reference coordinate, element = " << xiel << std::endl; MPI_Abort(MPI_COMM_WORLD,1); }
+    MapPhysicalPoint(*mshX,xiel,xi,parentPhysical,phiGeometry);
     unsigned yiel = 0;
     if (mshX->GetRefinedElementIndex(xiel)) {
       GetChildIndexAndLocalXi(ielType, xi, childIndex, yi);
@@ -878,11 +927,8 @@ void BBoxToIel::Project(const MultiLevelMesh &_mlMsh, LevelMarkers &lX,
       yiel = mshX->el->GetChildElement(xiel, 0);
     }
     unsigned kproc = mshY->IsdomBisectionSearch(yiel, PWCtype);
-
-    for (unsigned k = 0; k < _dim; k++) {
-      Yi_s[kproc].push_back(yi[k]);
-    }
-
+    for(unsigned k = 0; k < _dim; ++k) Yi_s[kproc].push_back(yi[k]);
+    for(unsigned k = 0; k < _dim; ++k) Yi_s[kproc].push_back(parentPhysical[k]);
     YIel_s[kproc].push_back(yiel);
     map_s[kproc].push_back(i - XIel.begin());
   }
@@ -899,7 +945,7 @@ void BBoxToIel::Project(const MultiLevelMesh &_mlMsh, LevelMarkers &lX,
   std::vector<std::vector<double>> Yi_r(_nprocs);
   std::vector<std::vector<unsigned>> YIel_r(_nprocs);
   for (unsigned kproc = 0; kproc < _nprocs; kproc++) {
-    Yi_r[kproc].resize(size_r[kproc] * _dim);
+    Yi_r[kproc].resize(size_r[kproc] * 2u * _dim);
     YIel_r[kproc].resize(size_r[kproc]);
   }
 
@@ -986,13 +1032,34 @@ void BBoxToIel::Project(const MultiLevelMesh &_mlMsh, LevelMarkers &lX,
 
   ZIel.reserve(Zsize);
 
-  for (unsigned kproc = 0; kproc < _nprocs; kproc++) {
-    for (unsigned i = 0; i < YIel_r[kproc].size(); i++) {
-      for (unsigned k = 0; k < _dim; k++) {
-        Zi[k].push_back(Yi_r[kproc][i * _dim + k]);
+  std::vector<double> childPhysical(_dim);
+  for(unsigned kproc = 0; kproc < _nprocs; ++kproc) {
+    for(unsigned i = 0; i < YIel_r[kproc].size(); ++i) {
+      const unsigned jel = YIel_r[kproc][i];
+      for(unsigned k = 0; k < _dim; ++k) { yi[k] = Yi_r[kproc][i*2u*_dim+k]; parentPhysical[k] = Yi_r[kproc][i*2u*_dim+_dim+k]; }
+      short unsigned geom = mshY->GetElementType(jel);
+      bool valid = NormalizeReference(geom,yi);
+      if(valid) { const double scale = MapPhysicalPoint(*mshY,jel,yi,childPhysical,phiGeometry); valid = PhysicalMatch(childPhysical,parentPhysical,scale); }
+      if(!valid) {
+        const unsigned n = mshY->GetElementDofNumber(jel,2);
+        std::vector<std::vector<double>> coordinates(_dim,std::vector<double>(n));
+        for(unsigned d = 0; d < _dim; ++d) for(unsigned j = 0; j < n; ++j) coordinates[d][j] = (*mshY->_topology->_Sol[d])(mshY->GetSolutionDof(j,jel,2));
+        std::vector<std::vector<std::vector<double>>> coefficients(3);
+        ProjectNodalToPolynomialCoefficients(coefficients[0],coordinates,geom,0);
+        ProjectNodalToPolynomialCoefficients(coefficients[2],coordinates,geom,2);
+        GetClosestPointInReferenceElement(coordinates,parentPhysical,geom,yi);
+        valid = GetInverseMapping_fast(2u,geom,coefficients,parentPhysical,yi,100u,_phi,_gradPhi) && NormalizeReference(geom,yi);
+        if(valid) { const double scale = MapPhysicalPoint(*mshY,jel,yi,childPhysical,phiGeometry); valid = PhysicalMatch(childPhysical,parentPhysical,scale); }
+        if(!valid) {
+          std::cerr << std::scientific << std::setprecision(17) << "AMR INTERPOLATION MAPPING FAILURE, rank = " << _iproc << ", level = " << levelX+1 << ", child = " << jel;
+          for(unsigned d = 0; d < _dim; ++d) std::cerr << ", x[" << d << "] = " << parentPhysical[d] << ", xi[" << d << "] = " << yi[d];
+          std::cerr << std::endl;
+          MPI_Abort(MPI_COMM_WORLD,1);
+        }
       }
-      ZIel.push_back(YIel_r[kproc][i]);
-      map_r[kproc][i] = ZIel.size() - 1u;
+      for(unsigned k = 0; k < _dim; ++k) Zi[k].push_back(yi[k]);
+      ZIel.push_back(jel);
+      map_r[kproc][i] = ZIel.size()-1u;
     }
   }
 

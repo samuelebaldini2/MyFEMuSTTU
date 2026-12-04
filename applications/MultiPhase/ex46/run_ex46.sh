@@ -36,6 +36,11 @@ LEVEL_OFFSET=2
 # ------------------------------------------------------------
 
 REINIT_METHOD="enriched-nodal"
+INTERPOLATION_AUDIT="${INTERPOLATION_AUDIT:-false}"
+INTERPOLATION_OPTIONS=()
+if [[ "${INTERPOLATION_AUDIT}" == "true" ]]; then
+  INTERPOLATION_OPTIONS+=(--interpolation-audit)
+fi
 
 # ------------------------------------------------------------
 # Time discretization
@@ -322,6 +327,7 @@ for uniform_levels in "${UNIFORM_LEVELS[@]}"; do
       echo "Velocity MG        : ${MULTIGRID_TYPE}"
       echo "Options file       : ${OPTIONS_FILE}"
       echo "Reinit method      : ${REINIT_METHOD}"
+      echo "Interpolation audit: ${INTERPOLATION_AUDIT}"
       echo "============================================================"
       echo
 
@@ -344,6 +350,7 @@ for uniform_levels in "${UNIFORM_LEVELS[@]}"; do
         --nprint "${NPRINT}" \
         --nreinit "${NREINIT}" \
         --reinit-method "${REINIT_METHOD}" \
+        "${INTERPOLATION_OPTIONS[@]}" \
         --cut-detection boundary
 
       echo

@@ -154,6 +154,8 @@ int main(int argc, char **argv) {
     for(int i = 1; i < argc; ++i) {
       if(enriched_reinit::ParseReinitOption(argc, argv, i, reinitOptions)) continue;
       const std::string option = argv[i];
+      if(option == "--interpolation-audit") { interpolationAudit = true; continue; }
+      if(option == "--help" || option == "-h") std::cout << "  --interpolation-audit (print every interpolation audit)\n";
       if(option == "--cut-detection") {
         if(i+1 >= argc) throw std::invalid_argument("Missing --cut-detection value.");
         TwoPhaseCutDetection() = CutFemLevelSetData::ParseDetection(argv[++i]);
@@ -441,7 +443,7 @@ int main(int argc, char **argv) {
       }
 
       mlMsh0.PrintInfo();
-      BBoxToIel bbox(mlMsh0, 0, 3);
+      BBoxToIel bbox0(mlMsh0, 0, 3);
 
       // Define solution on the multilevel mesh
       MultiLevelSolution mlSol0(&mlMsh0);
@@ -527,12 +529,14 @@ int main(int argc, char **argv) {
       mlmsh1->GenerateCoarseBoxMesh(nx, ny, nz, xmin, xmax, ymin, ymax, zmin, zmax, elementType, "seventh"); // Turek 1&2
 
       mlmsh1->RefineMesh(numberOfUniformLevels, numberOfUniformLevels, nullptr);
+      BBoxToIel bbox1(mlMsh1,0,3);
 
       UpdateColorFunction(*mlsol0, psiName, cName);
       if(levelC < levelF) RestrictPWDCField(*mlsol0, cName, levelC, levelF);
 
       mlsol0->AttachSetBoundaryConditionFunction(SetBoundaryCondition);
       mlsol0->GenerateBdc("All");
+      EnforceRK4VelocityBoundary(*mlsol0,vName,levelC,x_min,x_max);
 
       BoundaryAudit(*mlsol0, 0, "INITIAL_AFTER_BDC");
 
@@ -629,6 +633,8 @@ int main(int argc, char **argv) {
       }
 
       for (unsigned t = 1; t <= 1 + nSteps; t++) {
+        BBoxToIel& bbox = mlmsh0 == &mlMsh0 ? bbox0 : bbox1;
+        BBoxToIel& targetBbox = mlmsh1 == &mlMsh0 ? bbox0 : bbox1;
 
         BoundaryAudit(*mlsol0, t, "NEXT_STEP");
 
@@ -880,6 +886,7 @@ int main(int argc, char **argv) {
 
         //system2.MGsolve();
         system2.Solve();
+        EnforceRK4VelocityBoundary(mlSol2,vName,levelC-level0,x_min,x_max);
 
         *Sol0_C[c0Index] = *originalC;
 
@@ -916,6 +923,7 @@ int main(int argc, char **argv) {
           }
         }
 
+        EnforceRK4VelocityBoundary(*mlsol0,vName,levelC,x_min,x_max);
         if(t == nSteps + 1) {
           Solution* solC = mlsol0->GetSolutionLevel(levelC);
 
@@ -942,8 +950,6 @@ int main(int argc, char **argv) {
 
           break;
         }
-
-        bbox.SetMesh(mlmsh0->GetLevel(0));
 
         unsigned nLevels = numberOfUniformLevels + numberOfSelectiveLevels;
         std::vector<MyVector<double>> X0;
@@ -1016,17 +1022,18 @@ int main(int argc, char **argv) {
         LevelMarkers l0;
         std::vector<LevelMarkers> lX(nLevels);
 
-        bbox.GetInverseMappingOnCoarseLevel(X0, l0, lX[0]);
+        targetBbox.GetInverseMappingOnCoarseLevel(X0,l0,lX[0]);
+        unsigned long long missingLocal = 0, missingGlobal = 0;
+        for(bool inside : l0.GetPointInsideDomain()) if(!inside) ++missingLocal;
+        MPI_Allreduce(&missingLocal,&missingGlobal,1,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
+        if(missingGlobal) { if(iproc == 0) std::cerr << "AMR marker localization failed: " << missingGlobal << std::endl; MPI_Abort(MPI_COMM_WORLD,1); }
 
-        for (unsigned k = 1; k < numberOfUniformLevels; k++) {
-          bbox.Project(*mlmsh1, lX[k - 1], lX[k]);
-        }
+        for(unsigned k = 1; k < numberOfUniformLevels; ++k) targetBbox.Project(*mlmsh1,lX[k-1],lX[k]);
 
-        for (unsigned k = numberOfUniformLevels; k < nLevels; ++k) {
-          FlagFinestMeshLevel(*mlmsh1, lX[k - 1].GetElements());
-          mlmsh1->AddAMRMeshLevel(
-            false); // false -> it does not re-evaluate the AMR flag vector
-          bbox.Project(*mlmsh1, lX[k - 1], lX[k]);
+        for(unsigned k = numberOfUniformLevels; k < nLevels; ++k) {
+          FlagFinestMeshLevel(*mlmsh1,lX[k-1].GetElements());
+          mlmsh1->AddAMRMeshLevel(false);
+          targetBbox.Project(*mlmsh1,lX[k-1],lX[k]);
         }
 
         mlsol1->Build(mlmsh1);
@@ -1049,6 +1056,7 @@ int main(int argc, char **argv) {
         for(unsigned d = 0; d < dim; ++d) {
           mlsol1->GenerateBdc(vName[d].c_str());
         }
+        EnforceRK4VelocityBoundary(*mlsol1,vName,levelC,x_min,x_max);
         BoundaryAudit(*mlsol1, t, "AFTER_BDC");
 
         UpdateColorFunction(*mlsol1, psiName, cName);

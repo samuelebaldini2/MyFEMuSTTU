@@ -2028,10 +2028,11 @@ namespace femus {
 #include <cmath>
 #include <stdexcept>
 #include <algorithm>
+#include <limits>
 
 // Solve J * x = b for dim=1..3 using partial pivoting Gaussian elimination.
 // J is overwritten; b becomes x on return.
-  static inline void solve_small_inplace(const int dim, double J[3][3], double b[3]) {
+  static inline bool solve_small_inplace(const int dim, double J[3][3], double b[3]) {
     // Forward elimination with partial pivoting
     for (int k = 0; k < dim; ++k) {
       // pivot row selection
@@ -2052,8 +2053,7 @@ namespace femus {
       }
 
       const double piv = J[k][k];
-      // Optional guard (commented): if piv is near zero, you'd handle singularity.
-      // if (std::fabs(piv) < 1e-30) return;
+      if(!std::isfinite(piv) || piv == 0.) return false;
 
       // eliminate below
       for (int i = k + 1; i < dim; ++i) {
@@ -2077,7 +2077,9 @@ namespace femus {
       double s = b[i];
       for (int j = i + 1; j < dim; ++j) s -= J[i][j] * b[j];
       b[i] = s / J[i][i];
+      if(!std::isfinite(b[i])) return false;
     }
+    return true;
   }
 
 // Fast version: no returning F/J, no allocations.
@@ -2173,17 +2175,14 @@ namespace femus {
       F[2] = x[2] - F[2];
     }
 
-    // Solve J * delta = rhs, delta stored in F
-    solve_small_inplace(dim, J, F);
-
-    // Update xi and compute ||delta||^2
-    double delta2 = 0.0;
-    for (int k = 0; k < dim; ++k) {
+    if(!solve_small_inplace(dim,J,F)) return false;
+    double delta2 = 0.;
+    for(int k = 0; k < dim; ++k) {
       xi[k] += F[k];
-      delta2 += F[k] * F[k];
+      if(!std::isfinite(xi[k])) return false;
+      delta2 += F[k]*F[k];
     }
-
-    return (delta2 < 1.0e-9);
+    return std::isfinite(delta2) && delta2 < 1.e-26;
   }
 
   // bool GetNewLocalCoordinates(std::vector <double> &xi, const std::vector< double > &x, const std::vector <double> &phi,
@@ -2499,28 +2498,36 @@ namespace femus {
   bool GetInverseMapping_fast(const unsigned &solType, short unsigned &ielType, const std::vector < std::vector < std::vector <double > > > &aP,
                               const std::vector <double > &xl, std::vector <double > &xi, const unsigned &MaxNumberOfIteration,
                               std::vector < double > &phi, std::vector < std::vector < double > > &gradPhi) {
-
-    bool convergence = false;
-
-    unsigned counter = 0;
-    while (!convergence && counter < MaxNumberOfIteration) {
-      GetPolynomialShapeFunctionGradient(phi, gradPhi, xi, ielType, 0);
-      convergence = GetNewLocalCoordinates_fast(xi, xl, phi, gradPhi, aP[0]);
-      counter++;
-    }
-
-    if (solType != 0) {
-      convergence = false;
-
-      unsigned counter = 0;
-      while (!convergence && counter < MaxNumberOfIteration) {
-        GetPolynomialShapeFunctionGradient(phi, gradPhi, xi, ielType, solType);
-        convergence = GetNewLocalCoordinates_fast(xi, xl, phi, gradPhi, aP[solType]);
-        counter++;
+    const auto original = xi;
+    auto finite = [&]() { for(double v : xi) if(!std::isfinite(v)) return false; return true; };
+    auto solve = [&](const unsigned type) {
+      if(!finite()) return false;
+      for(unsigned k = 0; k < MaxNumberOfIteration; ++k) {
+        GetPolynomialShapeFunctionGradient(phi,gradPhi,xi,ielType,type);
+        const bool small = GetNewLocalCoordinates_fast(xi,xl,phi,gradPhi,aP[type]);
+        if(!finite()) return false;
+        if(!small && k+1 < MaxNumberOfIteration) continue;
+        GetPolynomialShapeFunctionGradient(phi,gradPhi,xi,ielType,type);
+        bool residualOK = true;
+        for(unsigned d = 0; d < gradPhi[0].size(); ++d) {
+          long double value = 0.L, scale = std::abs(static_cast<long double>(xl[d]));
+          for(unsigned j = 0; j < phi.size(); ++j) {
+            const long double term = static_cast<long double>(aP[type][d][j])*phi[j];
+            value += term;
+            scale += std::abs(term);
+          }
+          const long double tol = 256.L*std::numeric_limits<double>::epsilon()*std::max(scale,static_cast<long double>(std::numeric_limits<double>::min()));
+          residualOK = residualOK && std::isfinite(value) && std::abs(value-xl[d]) <= tol;
+        }
+        if(residualOK) return true;
       }
-    }
-
-    return convergence;
+      return false;
+    };
+    if(solType == 0) return solve(0);
+    if(!solve(0)) xi = original;
+    if(solve(solType)) return true;
+    xi = original;
+    return solve(solType);
   }
 
   const double XI[6][27][3] = {{

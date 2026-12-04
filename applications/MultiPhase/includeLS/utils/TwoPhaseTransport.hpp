@@ -25,6 +25,7 @@ enum class RK4FaceType {
 
 static std::vector<RK4FaceType> rk4MinFace;
 static std::vector<RK4FaceType> rk4MaxFace;
+static bool interpolationAudit = false;
 
 inline bool RK4ConstrainedCoordinate(
     const std::vector<MyVector<double>>& X,
@@ -224,6 +225,61 @@ void ProjectSolution(MultiLevelSolution & mlSol0 /* marker receive */, MultiLeve
   }
 }
 
+inline void PrintRK4Rejection(const unsigned reason, const std::vector<MyVector<double>>& X, const unsigned i, const unsigned stage, const double dt) {
+  static unsigned reported[6] = {};
+  static const char* names[6] = {"STAGE_OUTSIDE_BOX","STAGE_LOCALIZATION","STAGE_NONFINITE_VELOCITY","FINAL_OUTSIDE_BOX","FINAL_LOCALIZATION","FINAL_NONFINITE_VELOCITY"};
+  if(reason >= 6 || reported[reason] >= 12) return;
+  ++reported[reason];
+  int rank;
+  MPI_Comm_rank(MPI_COMM_WORLD,&rank);
+  std::cerr << std::scientific << std::setprecision(17) << "RK4 REJECTION: " << names[reason] << ", rank = " << rank << ", point = " << i << ", stage = " << stage << ", dt = " << dt;
+  for(unsigned d = 0; d < X.size(); ++d) std::cerr << ", x[" << d << "] = " << X[d][i];
+  std::cerr << std::endl;
+}
+
+inline void EnforceRK4VelocityBoundary(MultiLevelSolution& mlSol, const std::vector<std::string>& velName, const unsigned level, const std::vector<double>& x_min, const std::vector<double>& x_max) {
+  if(velName.empty()) return;
+  std::vector<MyVector<double>> X;
+  GetAllSolutionPoints(mlSol,velName[0],level,X);
+  Solution* sol = mlSol.GetSolutionLevel(level);
+  const unsigned type = mlSol.GetSolutionType(velName[0].c_str());
+  double localMax = 0.;
+  unsigned long long localCount = 0;
+  for(unsigned d = 0; d < velName.size(); ++d) {
+    if(mlSol.GetSolutionType(velName[d].c_str()) != type) throw std::runtime_error("Velocity components must have the same FE space");
+    const unsigned index = mlSol.GetIndex(velName[d].c_str());
+    NumericVector* u = sol->_Sol[index];
+    NumericVector* old = sol->GetSolutionTimeOrder(index) == 2 && index < sol->_SolOld.size() ? sol->_SolOld[index] : nullptr;
+    if(u->first_local_index() != X[0].begin() || u->last_local_index() != X[0].end()) { std::cerr << "Velocity DOF and coordinate layouts differ" << std::endl; MPI_Abort(MPI_COMM_WORLD,1); }
+    for(unsigned i = X[0].begin(); i < X[0].end(); ++i) {
+      double bound;
+      if(!RK4ConstrainedCoordinate(X,i,d,x_min,x_max,bound)) continue;
+      const double value = (*u)(i);
+      const double previous = old ? (*old)(i) : 0.;
+      if(!std::isfinite(value) || !std::isfinite(previous)) { std::cerr << "Nonfinite constrained velocity DOF = " << i << std::endl; MPI_Abort(MPI_COMM_WORLD,1); }
+      localMax = std::max(localMax,std::max(std::abs(value),std::abs(previous)));
+      if(value != 0.) u->set(i,0.);
+      if(old && previous != 0.) old->set(i,0.);
+      if(value != 0. || previous != 0.) ++localCount;
+    }
+    u->close();
+    if(old) old->close();
+  }
+  double globalMax = 0.;
+  unsigned long long globalCount = 0;
+  MPI_Allreduce(&localMax,&globalMax,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
+  MPI_Allreduce(&localCount,&globalCount,1,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
+  int rank;
+  MPI_Comm_rank(MPI_COMM_WORLD,&rank);
+  if(rank == 0 && (interpolationAudit || globalMax > 1.e-10)) {
+    const auto flags = std::cout.flags();
+    const auto precision = std::cout.precision();
+    std::cout << std::scientific << std::setprecision(8) << "VELOCITY BOUNDARY ENFORCEMENT: level = " << level << ", corrected DOFs = " << globalCount << ", max correction = " << globalMax << std::endl;
+    std::cout.flags(flags);
+    std::cout.precision(precision);
+  }
+}
+
 void TryRungeKutta4(std::vector<MyVector<double>>& X, MultiLevelSolution& mlSol, BBoxToIel& bbox, const std::vector<double>& x_min, const std::vector<double>& x_max, const std::vector<std::string>& velName, const unsigned vLevel, const double dt, std::vector<bool>& failed) {
   const unsigned dim = X.size();
 
@@ -271,6 +327,7 @@ void TryRungeKutta4(std::vector<MyVector<double>>& X, MultiLevelSolution& mlSol,
       }
 
       if(!CheckPointBoundingBox(X, i, x_min, x_max)) {
+        PrintRK4Rejection(3,X,i,4,dt);
         failed[p] = true;
       }
     }
@@ -294,17 +351,16 @@ void TryRungeKutta4(std::vector<MyVector<double>>& X, MultiLevelSolution& mlSol,
 
   for(unsigned i = first; i < last; ++i) {
     const unsigned p = i - first;
-
     if(!inside[p]) {
+      if(!failed[p]) PrintRK4Rejection(4,X,i,4,dt);
       failed[p] = true;
     }
-
     for(unsigned d = 0; d < dim; ++d) {
       if(!std::isfinite(l0.GetFields()[d][i])) {
+        if(!failed[p]) PrintRK4Rejection(5,X,i,4,dt);
         failed[p] = true;
       }
     }
-
     if(failed[p]) {
       for(unsigned d = 0; d < dim; ++d) {
         X[d][i] = Xold[d][i];
@@ -344,7 +400,11 @@ void RungeKutta4Adaptive(std::vector<MyVector<double>>& X, MultiLevelSolution& m
   MPI_Comm_rank(MPI_COMM_WORLD, &iproc);
 
   if(iproc == 0) {
-    std::cout << "RK4 substepping:" << " failed points = " << globalFailed << ", depth = " << depth << ", dt = " << dt << std::endl;
+    const auto flags = std::cout.flags();
+    const auto precision = std::cout.precision();
+    std::cout << "RK4 substepping:" << " failed points = " << globalFailed << ", depth = " << depth << ", dt = " << std::scientific << std::setprecision(17) << dt << std::endl;
+    std::cout.flags(flags);
+    std::cout.precision(precision);
   }
 
   // Stop if the maximum subdivision depth is reached.
@@ -621,6 +681,7 @@ void rkStep(MultiLevelSolution& mlSol, BBoxToIel& bbox, const std::vector<double
 
     // Reject points that genuinely leave the domain.
     if(!CheckPointBoundingBox(Xk, i, x_min, x_max)) {
+      PrintRK4Rejection(0,Xk,i,rk,dt);
       failed[p] = true;
 
       if(rk == 0) {
@@ -652,46 +713,30 @@ void rkStep(MultiLevelSolution& mlSol, BBoxToIel& bbox, const std::vector<double
 
   K.push_back(l0.GetFields());
 
-  // Detect failed localization and invalid velocities.
+  double localBoundaryVelocity = 0.;
+  unsigned long long localViolations = 0;
   for(unsigned i = first; i < last; ++i) {
     const unsigned p = i - first;
-
     if(!inside[p]) {
+      if(!failed[p]) PrintRK4Rejection(1,Xk,i,rk,dt);
       failed[p] = true;
     }
-
     for(unsigned d = 0; d < dim; ++d) {
       if(!std::isfinite(K[rk][d][i])) {
+        if(!failed[p]) PrintRK4Rejection(2,Xk,i,rk,dt);
         failed[p] = true;
       }
     }
-
-    // if(!failed[p]) continue;
     if(!failed[p]) {
-
       for(unsigned d = 0; d < dim; ++d) {
-
         double value;
-
-        if(RK4ConstrainedCoordinate(
-            X, i, d, x_min, x_max, value)) {
-
-          // Check the interpolated velocity BEFORE correcting it.
-          if(std::abs(K[rk][d][i]) > 1.e-10) {
-
-            std::cerr << std::setprecision(17)
-                      << "RK4 BOUNDARY VELOCITY VIOLATION"
-                      << ", point = " << i
-                      << ", component = " << d
-                      << ", stage = " << rk
-                      << ", velocity = " << K[rk][d][i]
-                      << std::endl;
-          }
-
+        if(RK4ConstrainedCoordinate(Xk,i,d,x_min,x_max,value)) {
+          const double raw = std::abs(K[rk][d][i]);
+          localBoundaryVelocity = std::max(localBoundaryVelocity,raw);
+          if(raw > 1.e-10) ++localViolations;
           K[rk][d][i] = 0.;
         }
       }
-
       continue;
     }
 
@@ -708,11 +753,20 @@ void rkStep(MultiLevelSolution& mlSol, BBoxToIel& bbox, const std::vector<double
       MPI_Abort(MPI_COMM_WORLD, 1);
     }
 
-    // Placeholder velocities.
-    // The entire RK step for this point will be rejected.
-    for(unsigned d = 0; d < dim; ++d) {
-      K[rk][d][i] = 0.;
-    }
+    for(unsigned d = 0; d < dim; ++d) K[rk][d][i] = 0.;
+  }
+  double globalBoundaryVelocity = 0.;
+  unsigned long long globalViolations = 0;
+  MPI_Allreduce(&localBoundaryVelocity,&globalBoundaryVelocity,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
+  MPI_Allreduce(&localViolations,&globalViolations,1,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
+  int rank;
+  MPI_Comm_rank(MPI_COMM_WORLD,&rank);
+  if(rank == 0 && (interpolationAudit || globalViolations)) {
+    const auto flags = std::cout.flags();
+    const auto precision = std::cout.precision();
+    std::cout << std::scientific << std::setprecision(8) << "RK4 BOUNDARY ENFORCEMENT: stage = " << rk << ", violations = " << globalViolations << ", max raw constrained velocity = " << globalBoundaryVelocity << std::endl;
+    std::cout.flags(flags);
+    std::cout.precision(precision);
   }
 }
 
@@ -721,6 +775,7 @@ void InterpolateSolution(LevelMarkers & l0, MultiLevelSolution & mlSol0, BBoxToI
   MultiLevelMesh &mlMsh0 = *mlSol0.GetMultilevelMesh();
   const unsigned nLevels = level + 1u; //mlMsh0.GetNumberOfLevels();
   assert(bbox.GetLevel() < nLevels);
+  bbox.SetMesh(mlMsh0.GetLevel(bbox.GetLevel()));
   const unsigned bboxLevels = nLevels - bbox.GetLevel();
 
   std::vector<LevelMarkers> lX(bboxLevels);
@@ -783,19 +838,82 @@ void InterpolateSolution(LevelMarkers & l0, MultiLevelSolution & mlSol0, BBoxToI
     lTop.GetFields()[d].buildFromLocal(psiLocal);
   }
 
-  // Project Psi backward through the marker hierarchy
-  std::vector<std::vector<double>> Wfield_r;
-  std::vector<std::vector<double>> Wfield_s;
-
-  const bool backward = true;
-
-  for (int l = static_cast<int>(bboxLevels) - 1; l >= 1; --l) {
-    lX[l].RebuildLocalFromField(Wfield_r, nFields, backward);
-    lX[l - 1].SendLocalField(Wfield_r, Wfield_s);
-    lX[l - 1].RebuildFieldFromLocal(Wfield_s, nFields, backward);
+  const unsigned transferFields = nFields+dim+1u;
+  lTop.GetFields().resize(transferFields);
+  std::vector<std::vector<double>> geometry(dim+1u,std::vector<double>(Iel.end()-Iel.begin(),0.));
+  std::vector<double> xiGeometry(dim), phiGeometry;
+  for(unsigned ip = Iel.begin(); ip < Iel.end(); ++ip) {
+    const unsigned iel = Iel[ip], geom = msh0.GetElementType(iel), n = msh0.GetElementDofNumber(iel,2);
+    for(unsigned d = 0; d < dim; ++d) xiGeometry[d] = Xi[d][ip];
+    phiGeometry.resize(n);
+    msh0._finiteElement[geom][2]->GetPhi(phiGeometry,xiGeometry);
+    double scale = 0.;
+    for(unsigned d = 0; d < dim; ++d) {
+      long double value = 0.L;
+      for(unsigned j = 0; j < n; ++j) {
+        const double node = (*msh0._topology->_Sol[d])(msh0.GetSolutionDof(j,iel,2));
+        value += static_cast<long double>(phiGeometry[j])*node;
+        scale = std::max(scale,std::abs(node));
+      }
+      geometry[d][ip-Iel.begin()] = static_cast<double>(value);
+    }
+    geometry[dim][ip-Iel.begin()] = std::max(scale,std::numeric_limits<double>::min());
   }
-
-  lX[0].RebuildLocalFromField(Wfield_r, nFields, backward);
-  l0.SendLocalField(Wfield_r, Wfield_s);
-  l0.RebuildFieldFromLocal(Wfield_s, nFields, backward);
+  for(unsigned d = 0; d <= dim; ++d) lTop.GetFields()[nFields+d].buildFromLocal(geometry[d]);
+  std::vector<std::vector<double>> Wfield_r, Wfield_s;
+  const bool backward = true;
+  for(int l = static_cast<int>(bboxLevels)-1; l >= 1; --l) {
+    lX[l].RebuildLocalFromField(Wfield_r,transferFields,backward);
+    lX[l-1].SendLocalField(Wfield_r,Wfield_s);
+    lX[l-1].RebuildFieldFromLocal(Wfield_s,transferFields,backward);
+  }
+  lX[0].RebuildLocalFromField(Wfield_r,transferFields,backward);
+  l0.SendLocalField(Wfield_r,Wfield_s);
+  l0.RebuildFieldFromLocal(Wfield_s,transferFields,backward);
+  int rank;
+  MPI_Comm_rank(MPI_COMM_WORLD,&rank);
+  unsigned long long localCounts[4] = {0,0,0,l0.GetDuplicateCount()}, globalCounts[4] = {};
+  double localMax[4] = {}, globalMax[4] = {};
+  const auto& inside = l0.GetPointInsideDomain();
+  const auto& duplicates = l0.GetDuplicateDifference();
+  for(unsigned j = 0; j < nFields; ++j) localMax[2] = std::max(localMax[2],duplicates[j]);
+  for(unsigned d = 0; d < dim; ++d) localMax[3] = std::max(localMax[3],duplicates[nFields+d]);
+  for(unsigned i = X[0].begin(); i < X[0].end(); ++i) {
+    if(!inside[i-X[0].begin()]) { ++localCounts[0]; continue; }
+    const double scale = l0.GetFields()[nFields+dim][i];
+    bool valid = std::isfinite(scale) && scale > 0.;
+    double error = 0.;
+    for(unsigned d = 0; d < dim; ++d) {
+      const double reconstructed = l0.GetFields()[nFields+d][i];
+      valid = valid && std::isfinite(reconstructed) && std::isfinite(X[d][i]);
+      if(std::isfinite(reconstructed)) error = std::max(error,std::abs(reconstructed-X[d][i]));
+    }
+    localMax[0] = std::max(localMax[0],error);
+    if(!valid || error > 1.e-12*scale) {
+      if(localCounts[1] < 10) {
+        std::cerr << std::scientific << std::setprecision(17) << "INTERPOLATION GEOMETRY ERROR, rank = " << rank << ", level = " << level << ", point = " << i << ", error = " << error;
+        for(unsigned d = 0; d < dim; ++d) std::cerr << ", x[" << d << "] = " << X[d][i] << ", reconstructed[" << d << "] = " << l0.GetFields()[nFields+d][i];
+        std::cerr << std::endl;
+      }
+      ++localCounts[1];
+    }
+    bool fieldFinite = true;
+    for(unsigned j = 0; j < nFields; ++j) {
+      const double value = l0.GetFields()[j][i];
+      fieldFinite = fieldFinite && std::isfinite(value);
+      if(std::isfinite(value)) localMax[1] = std::max(localMax[1],std::abs(value));
+    }
+    if(!fieldFinite) ++localCounts[2];
+  }
+  MPI_Allreduce(localCounts,globalCounts,4,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
+  MPI_Allreduce(localMax,globalMax,4,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
+  if(rank == 0 && (interpolationAudit || globalCounts[0] || globalCounts[1] || globalCounts[2])) {
+    const auto flags = std::cout.flags();
+    const auto precision = std::cout.precision();
+    std::cout << std::scientific << std::setprecision(8) << "INTERPOLATION AUDIT: level = " << level << ", max geometry error = " << globalMax[0] << ", missing = " << globalCounts[0] << ", wrong geometry = " << globalCounts[1] << ", nonfinite fields = " << globalCounts[2] << ", max field component = " << globalMax[1] << ", duplicate returns = " << globalCounts[3] << ", max duplicate field difference = " << globalMax[2] << ", max duplicate geometry difference = " << globalMax[3] << std::endl;
+    std::cout.flags(flags);
+    std::cout.precision(precision);
+  }
+  if(globalCounts[1]) MPI_Abort(MPI_COMM_WORLD,1);
+  l0.GetFields().resize(nFields);
 }

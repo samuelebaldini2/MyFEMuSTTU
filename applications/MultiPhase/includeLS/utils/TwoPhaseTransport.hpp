@@ -2,6 +2,7 @@
 
 #include "TwoPhaseMarkerPoints.hpp"
 #include <algorithm>
+#include <array>
 #include <limits>
 
 void RungeKutta4(std::vector<MyVector<double>> &X, MultiLevelSolution & mlSol, BBoxToIel & bbox, const std::vector<double> x_min, const std::vector<double> x_max, const std::vector<std::string> &velName, const unsigned vlevel, const double dt);
@@ -41,7 +42,12 @@ void rkStep(MultiLevelSolution& mlSol, BBoxToIel& bbox, const std::vector<double
 
 inline bool CheckPointBoundingBox(std::vector<MyVector<double>>& X, const unsigned i, const std::vector<double>& x_min, const std::vector<double>& x_max);
 
-void InterpolateSolution(LevelMarkers &l0, MultiLevelSolution &mlSol0, BBoxToIel &bbox, std::vector<MyVector<double>> &X, const std::vector< std::string >solName, const unsigned level, const double c);
+// Optional provenance for diagnostic interpolation only: chosen leaf rank,
+// element ID and refinement level, in the original local point order.
+struct InterpolationSourceTrace {
+  std::vector<std::array<unsigned,3>> source;
+};
+void InterpolateSolution(LevelMarkers &l0, MultiLevelSolution &mlSol0, BBoxToIel &bbox, std::vector<MyVector<double>> &X, const std::vector< std::string >solName, const unsigned level, const double c, InterpolationSourceTrace* trace = nullptr);
 
 void ProjectSolution(MultiLevelSolution &mlSol0 /* target */, MultiLevelSolution &mlSol1 /* source */, BBoxToIel &bbox, const std::vector<double> x_min, const std::vector<double> x_max, const std::vector<std::string> solName, const unsigned s0Level, const unsigned s1Level, const std::vector<std::string> vName = {}, const unsigned vLevel = UINT_MAX, const Boundary& bd_inflow = Boundary(), const double dt = 0., const double time = 0., const double period = 0.);
 
@@ -792,7 +798,7 @@ void rkStep(MultiLevelSolution& mlSol, BBoxToIel& bbox, const std::vector<double
   }
 }
 
-void InterpolateSolution(LevelMarkers & l0, MultiLevelSolution & mlSol0, BBoxToIel & bbox, std::vector<MyVector<double>> &X, const std::vector< std::string >solName, const unsigned level, const double c) {
+void InterpolateSolution(LevelMarkers & l0, MultiLevelSolution & mlSol0, BBoxToIel & bbox, std::vector<MyVector<double>> &X, const std::vector< std::string >solName, const unsigned level, const double c, InterpolationSourceTrace* trace) {
   const unsigned &nFields = solName.size();
   MultiLevelMesh &mlMsh0 = *mlSol0.GetMultilevelMesh();
   const unsigned nLevels = level + 1u; //mlMsh0.GetNumberOfLevels();
@@ -860,7 +866,8 @@ void InterpolateSolution(LevelMarkers & l0, MultiLevelSolution & mlSol0, BBoxToI
     lTop.GetFields()[d].buildFromLocal(psiLocal);
   }
 
-  const unsigned transferFields = nFields+dim+1u;
+  const unsigned geometryFields = nFields+dim+1u;
+  const unsigned transferFields = geometryFields+(trace?3u:0u);
   lTop.GetFields().resize(transferFields);
   std::vector<std::vector<double>> geometry(dim+1u,std::vector<double>(Iel.end()-Iel.begin(),0.));
   std::vector<double> xiGeometry(dim), phiGeometry;
@@ -882,6 +889,15 @@ void InterpolateSolution(LevelMarkers & l0, MultiLevelSolution & mlSol0, BBoxToI
     geometry[dim][ip-Iel.begin()] = std::max(scale,std::numeric_limits<double>::min());
   }
   for(unsigned d = 0; d <= dim; ++d) lTop.GetFields()[nFields+d].buildFromLocal(geometry[d]);
+  if(trace) {
+    std::vector<std::vector<double>> provenance(3,std::vector<double>(Iel.end()-Iel.begin()));
+    for(unsigned ip=Iel.begin();ip<Iel.end();++ip) {
+      provenance[0][ip-Iel.begin()]=msh0.processor_id();
+      provenance[1][ip-Iel.begin()]=Iel[ip];
+      provenance[2][ip-Iel.begin()]=msh0.el->GetElementLevel(Iel[ip]);
+    }
+    for(unsigned j=0;j<3;++j) lTop.GetFields()[geometryFields+j].buildFromLocal(provenance[j]);
+  }
   std::vector<std::vector<double>> Wfield_r, Wfield_s;
   const bool backward = true;
   for(int l = static_cast<int>(bboxLevels)-1; l >= 1; --l) {
@@ -937,5 +953,16 @@ void InterpolateSolution(LevelMarkers & l0, MultiLevelSolution & mlSol0, BBoxToI
     std::cout.precision(precision);
   }
   if(globalCounts[1]) MPI_Abort(MPI_COMM_WORLD,1);
+  if(trace) {
+    const unsigned invalid=std::numeric_limits<unsigned>::max();
+    trace->source.assign(X[0].end()-X[0].begin(),std::array<unsigned,3>{{invalid,invalid,invalid}});
+    for(unsigned i=X[0].begin();i<X[0].end();++i) if(inside[i-X[0].begin()]) {
+      for(unsigned j=0;j<3;++j) {
+        const double v=l0.GetFields()[geometryFields+j][i];
+        if(std::isfinite(v) && v>=0. && v<invalid && std::floor(v)==v)
+          trace->source[i-X[0].begin()][j]=static_cast<unsigned>(v);
+      }
+    }
+  }
   l0.GetFields().resize(nFields);
 }

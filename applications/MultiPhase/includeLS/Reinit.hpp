@@ -44,6 +44,12 @@ class Reinit {
       _mlSol1.Initialize("All");
     }
 
+    // The audit reads the actual temporary distance field, before Sigmoid.
+    NumericVector& WorkingField() {
+      const unsigned level=_mlSol1.GetMultilevelMesh()->GetNumberOfLevels()-1u;
+      return *_mlSol1.GetLevel(level)->_Sol[_mlSol1.GetIndex("Psi")];
+    }
+
     struct DofPair {
       unsigned meshDof;
       unsigned solDof;

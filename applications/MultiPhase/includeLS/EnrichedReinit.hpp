@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <iomanip>
+#include <functional>
 #include <sstream>
 #include <limits>
 #include <memory>
@@ -521,9 +522,11 @@ inline void ComputeQ1Multiplier(Mesh& mesh, NumericVector& original,
 
 // No persistent fields are added to MultiLevelSolution. Existing Psi contains
 // the geometric target until BOTH requested stages have succeeded.
+// Optional observer: stage, field kind, and the actual vector (read only).
+using ReinitAudit = std::function<void(const char*,const char*,NumericVector&)>;
 inline void ReinitEnriched(MultiLevelSolution& sol, const std::string& psiName,
                     NumericVector& original, const ReinitOptions& o,
-                    bool axisymmetric, double axisCoordinate) {
+                    bool axisymmetric, double axisCoordinate, const ReinitAudit& audit = {}) {
   if(o.method == ReinitMethod::Geometric)
     throw std::invalid_argument("ReinitEnriched requires an enriched method");
   const double start=MPI_Wtime();
@@ -547,6 +550,7 @@ inline void ReinitEnriched(MultiLevelSolution& sol, const std::string& psiName,
   if(!ReinitAllValid(ok)) throw std::runtime_error("Unsupported reinit mesh/ownership layout");
   auto multiplier=NumericVector::build(); multiplier->init(original);
   ComputeQ1Multiplier(finest,original,target,*multiplier,o,axisymmetric,axisCoordinate);
+  if(audit) audit("AFTER_Q1_MULTIPLIER","Q1_MULTIPLIER_ON_Q2",*multiplier);
   if(o.method==ReinitMethod::EnrichedNodal) {
     std::vector<double> nodal(l2.last-l2.first);
     for(unsigned i=l2.first;i<l2.last;++i) {
@@ -567,6 +571,7 @@ inline void ReinitEnriched(MultiLevelSolution& sol, const std::string& psiName,
     SolveReinitSystem(m,system,"reinit_project_",*projected);
     target=*projected; target.close();
   }
+  if(audit) audit(o.method==ReinitMethod::EnrichedNodal?"AFTER_ENRICHED_PRODUCT":"AFTER_ENRICHED_PROJECTION","PSI",target);
   double elapsed=MPI_Wtime()-start, seconds=0.;
   MPI_Allreduce(&elapsed,&seconds,1,MPI_DOUBLE,MPI_MAX,MPI_COMM_WORLD);
   if(rank==0) std::cout<<"[Reinit] "<<ReinitMethodName(o.method)<<" seconds="<<seconds<<'\n';
@@ -585,7 +590,8 @@ inline void Reinitialize(MultiLevelSolution& sol,
                          double axisCoordinate,
                          const std::vector<double>& xMin = {},
                          const std::vector<double>& xMax = {},
-                         const bool projectionAudit = false) {
+                         const bool projectionAudit = false,
+                         const ReinitAudit& audit = {}) {
   try {
     const bool enriched = options.method != ReinitMethod::Geometric;
     std::unique_ptr<NumericVector> original;
@@ -602,13 +608,19 @@ inline void Reinitialize(MultiLevelSolution& sol,
     {
       Reinit reinit(psiName, sol, mollifier);
       reinit.farFieldReinit(markers);
+      if(audit) audit("AFTER_FAR_FIELD_REINIT","RAW_DISTANCE",reinit.WorkingField());
       reinit.interfaceFieldReinit(bbox,xMin,xMax,projectionAudit);
+      if(audit) audit("AFTER_NEWTON_REINIT","RAW_DISTANCE",reinit.WorkingField());
       reinit.updateSolution();
+      if(audit) {
+        const unsigned level=sol.GetMultilevelMesh()->GetNumberOfLevels()-1u;
+        audit("AFTER_GEOMETRIC_REINIT","PSI",*sol.GetLevel(level)->_Sol[sol.GetIndex(psiName.c_str())]);
+      }
     }
 
     if(enriched)
       ReinitEnriched(sol, psiName, *original, options,
-                     axisymmetric, axisCoordinate);
+                     axisymmetric, axisCoordinate,audit);
   } catch(const std::exception& e) {
     int rank = 0;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);

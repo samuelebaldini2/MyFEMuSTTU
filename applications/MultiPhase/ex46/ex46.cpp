@@ -55,6 +55,7 @@ bool printdb = false;
 #include "../includeLS/Utils.hpp"
 #include "../includeLS/utils/TwoPhaseBoundaryTransport.hpp"
 #include "../includeLS/EnrichedReinit.hpp"
+#include "../includeLS/utils/TwoPhaseAMRDiagnostics.hpp"
 
 std::vector<std::vector<std::vector < std::vector < std::pair < unsigned, double> > > > > PMatrix(6); //projection matrix between elements;
 
@@ -150,6 +151,7 @@ int main(int argc, char **argv) {
   SimulationArgs args;
   bool boundarySnapshotAudit = false;
   boundary_transport::AuditSchedule boundaryTransportAudit;
+  boundary_transport::AuditSchedule amrAuditSchedule;
   enriched_reinit::ReinitOptions reinitOptions;
   TwoPhaseCutDetection() = CutFemLevelSetData::Detection::Boundary;
 
@@ -157,6 +159,12 @@ int main(int argc, char **argv) {
     for(int i = 1; i < argc; ++i) {
       if(enriched_reinit::ParseReinitOption(argc, argv, i, reinitOptions)) continue;
       const std::string option = argv[i];
+      if(option == "--amr-audit-steps") {
+        if(i+1 >= argc) throw std::invalid_argument("Missing --amr-audit-steps value.");
+        amrAuditSchedule = boundary_transport::ParseAuditSchedule(argv[++i]);
+        continue;
+      }
+      if(option == "--help" || option == "-h") std::cout << "  --amr-audit-steps off|all|N[,N...] (default off)\n";
       if(option == "--boundary-transport-audit-steps") {
         if(i+1 >= argc) throw std::invalid_argument("Missing --boundary-transport-audit-steps value.");
         boundaryTransportAudit = boundary_transport::ParseAuditSchedule(argv[++i]);
@@ -512,7 +520,16 @@ int main(int argc, char **argv) {
         boundaryAuditStarted = true;
       };
 
+      amr_diagnostics::Audit amrAudit("amr_consistency_LC"+std::to_string(levelC)+
+          "_LF"+std::to_string(levelF)+"_NS"+std::to_string(nSteps));
+      auto AMRAudit = [&](MultiLevelSolution& sol, const unsigned step, const char* stage, BBoxToIel* identity = nullptr) {
+        if(!amrAuditSchedule.Enabled(step)) return;
+        auto& psiField=*sol.GetLevel(levelF)->_Sol[sol.GetIndex(psiName.c_str())];
+        amrAudit.Check(sol,psiName,psiField,levelF,x_min,x_max,step,stage,"PSI",identity);
+      };
+
       InitLevelSet(mlSol0, psiName, psi);
+      AMRAudit(mlSol0,0,"INITIAL");
       // UpdateColorFunction(mlSol0, psiName, cName);
 
       
@@ -649,6 +666,7 @@ int main(int argc, char **argv) {
         BBoxToIel& targetBbox = mlmsh1 == &mlMsh0 ? bbox0 : bbox1;
 
         BoundaryAudit(*mlsol0, t, "NEXT_STEP");
+        AMRAudit(*mlsol0,t,"NEXT_STEP");
 
         std::cout << "==============================================\n";
         std::cout << "  ITERATION " << t << std::endl;
@@ -1012,9 +1030,14 @@ int main(int argc, char **argv) {
         // }
 
         BoundaryAudit(*mlsol0, t, "BEFORE_REINIT");
+        AMRAudit(*mlsol0,t,"BEFORE_REINIT");
 
         if(t % nReinit == 0) {
-          enriched_reinit::Reinitialize(*mlsol0,psiName,m,X0,bbox,reinitOptions,axisymmetric != 0,axisCoordinate,x_min,x_max,interpolationAudit || boundaryTransportAudit.Enabled(t));
+          enriched_reinit::ReinitAudit reinitAMRAudit;
+          if(amrAuditSchedule.Enabled(t)) reinitAMRAudit = [&](const char* stage,const char* fieldKind,NumericVector& field) {
+            amrAudit.Check(*mlsol0,psiName,field,levelF,x_min,x_max,t,stage,fieldKind);
+          };
+          enriched_reinit::Reinitialize(*mlsol0,psiName,m,X0,bbox,reinitOptions,axisymmetric != 0,axisCoordinate,x_min,x_max,interpolationAudit || boundaryTransportAudit.Enabled(t),reinitAMRAudit);
 
           BoundaryAudit(*mlsol0, t, "AFTER_REINIT");
 
@@ -1025,6 +1048,8 @@ int main(int argc, char **argv) {
         // if (t == 1)
         //   WritePointsVTK("./output/points.0.vtk", X0);
 
+        // Source field used by the actual backward characteristic projection.
+        AMRAudit(*mlsol0,t,"BEFORE_TRANSPORT",&bbox);
         RungeKutta4(X0, *mlsol0, bbox, x_min, x_max, vName, levelC, dt); // move the interface points forward in time using the velocity mls0(lC)
 
         // if (t % 1 == 0)
@@ -1059,6 +1084,7 @@ int main(int argc, char **argv) {
         mlsol1->GenerateBdc("All");
 
         ProjectSolution(*mlsol0, *mlsol1, bbox, x_min, x_max, {psiName}, levelF, levelF, vName, levelC, zero_bd, -dt, time, period);
+        AMRAudit(*mlsol1,t,"AFTER_TRANSPORT");
         BoundaryAudit(*mlsol1, t, "AFTER_TRANSPORT");
         boundary_transport::AuditAfterProjection(*mlsol0,*mlsol1,bbox,psiName,levelF,vName,levelC,x_min,x_max,-dt,t,boundaryTransportAudit.Enabled(t));
         ProjectSolution(*mlsol0, *mlsol1, bbox, x_min, x_max, vName, levelC, levelC);
@@ -1074,6 +1100,7 @@ int main(int argc, char **argv) {
 
         UpdateColorFunction(*mlsol1, psiName, cName);
         if(levelC < levelF) RestrictPWDCField(*mlsol1, cName, levelC, levelF);
+        AMRAudit(*mlsol1,t,"AFTER_COLOR_UPDATE");
         BoundaryAudit(
     *mlsol1, t, "AFTER_COLOR_UPDATE");
 

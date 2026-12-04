@@ -53,6 +53,7 @@ BOUNDARY_TRANSPORT_OPTIONS=(--boundary-transport-audit-steps "${BOUNDARY_TRANSPO
 if [[ "${BOUNDARY_AUDIT}" == "true" ]]; then
   BOUNDARY_TRANSPORT_OPTIONS+=(--boundary-audit)
 fi
+AMR_AUDIT_STEPS="${AMR_AUDIT_STEPS:-off}"
 
 # ------------------------------------------------------------
 # Time discretization
@@ -342,6 +343,7 @@ for uniform_levels in "${UNIFORM_LEVELS[@]}"; do
       echo "Interpolation audit: ${INTERPOLATION_AUDIT}"
       echo "Boundary snapshots    : ${BOUNDARY_AUDIT}"
       echo "Boundary audit steps  : ${BOUNDARY_TRANSPORT_AUDIT_STEPS}"
+      echo "AMR audit steps       : ${AMR_AUDIT_STEPS}"
       echo "============================================================"
       echo
 
@@ -366,6 +368,7 @@ for uniform_levels in "${UNIFORM_LEVELS[@]}"; do
         --reinit-method "${REINIT_METHOD}" \
         "${INTERPOLATION_OPTIONS[@]}" \
         "${BOUNDARY_TRANSPORT_OPTIONS[@]}" \
+        --amr-audit-steps "${AMR_AUDIT_STEPS}" \
         --cut-detection boundary
 
       echo

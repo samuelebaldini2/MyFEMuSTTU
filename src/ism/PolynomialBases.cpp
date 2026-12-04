@@ -18,7 +18,9 @@
 #include<cmath>
 
 #include <vector>
-#include <algorithm> // std::swap
+#include <algorithm>
+#include <limits>
+#include <stdexcept>
 
 #include "PolynomialBases.hpp"
 #include "GeomElTypeEnum.hpp"
@@ -2025,10 +2027,6 @@ namespace femus {
     return (delta2 < 1.0e-9);
   }
 
-#include <cmath>
-#include <stdexcept>
-#include <algorithm>
-#include <limits>
 
 // Solve J * x = b for dim=1..3 using partial pivoting Gaussian elimination.
 // J is overwritten; b becomes x on return.

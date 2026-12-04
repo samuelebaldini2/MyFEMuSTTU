@@ -344,6 +344,7 @@ for uniform_levels in "${UNIFORM_LEVELS[@]}"; do
       echo "Boundary snapshots    : ${BOUNDARY_AUDIT}"
       echo "Boundary audit steps  : ${BOUNDARY_TRANSPORT_AUDIT_STEPS}"
       echo "AMR audit steps       : ${AMR_AUDIT_STEPS}"
+      echo "Psi AMR correction    : ${PSI_AMR_CORRECTION:-on}"
       echo "============================================================"
       echo
 
@@ -369,6 +370,7 @@ for uniform_levels in "${UNIFORM_LEVELS[@]}"; do
         "${INTERPOLATION_OPTIONS[@]}" \
         "${BOUNDARY_TRANSPORT_OPTIONS[@]}" \
         --amr-audit-steps "${AMR_AUDIT_STEPS}" \
+        --psi-amr-correction "${PSI_AMR_CORRECTION:-on}" \
         --cut-detection boundary
 
       echo

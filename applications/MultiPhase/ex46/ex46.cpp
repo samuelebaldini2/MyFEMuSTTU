@@ -56,6 +56,7 @@ bool printdb = false;
 #include "../includeLS/utils/TwoPhaseBoundaryTransport.hpp"
 #include "../includeLS/EnrichedReinit.hpp"
 #include "../includeLS/utils/TwoPhaseAMRDiagnostics.hpp"
+#include "../includeLS/utils/TwoPhaseAMRCorrection.hpp"
 
 std::vector<std::vector<std::vector < std::vector < std::pair < unsigned, double> > > > > PMatrix(6); //projection matrix between elements;
 
@@ -152,6 +153,7 @@ int main(int argc, char **argv) {
   bool boundarySnapshotAudit = false;
   boundary_transport::AuditSchedule boundaryTransportAudit;
   boundary_transport::AuditSchedule amrAuditSchedule;
+  bool psiAmrCorrection = true;
   enriched_reinit::ReinitOptions reinitOptions;
   TwoPhaseCutDetection() = CutFemLevelSetData::Detection::Boundary;
 
@@ -159,6 +161,14 @@ int main(int argc, char **argv) {
     for(int i = 1; i < argc; ++i) {
       if(enriched_reinit::ParseReinitOption(argc, argv, i, reinitOptions)) continue;
       const std::string option = argv[i];
+      if(option == "--psi-amr-correction") {
+        if(i+1 >= argc) throw std::invalid_argument("Missing --psi-amr-correction value.");
+        const std::string value = argv[++i];
+        if(value != "on" && value != "off") throw std::invalid_argument("--psi-amr-correction must be on or off.");
+        psiAmrCorrection = value == "on";
+        continue;
+      }
+      if(option == "--help" || option == "-h") std::cout << "  --psi-amr-correction on|off (default on)\n";
       if(option == "--amr-audit-steps") {
         if(i+1 >= argc) throw std::invalid_argument("Missing --amr-audit-steps value.");
         amrAuditSchedule = boundary_transport::ParseAuditSchedule(argv[++i]);
@@ -527,9 +537,16 @@ int main(int argc, char **argv) {
         auto& psiField=*sol.GetLevel(levelF)->_Sol[sol.GetIndex(psiName.c_str())];
         amrAudit.Check(sol,psiName,psiField,levelF,x_min,x_max,step,stage,"PSI",identity);
       };
+      // Enforcement must not depend on the diagnostic schedule.
+      auto CorrectPsiAMR = [&](MultiLevelSolution& sol, const unsigned step, const char* stage) {
+        if(!psiAmrCorrection) return;
+        amr_correction::Enforce(sol,psiName,levelF,step,stage);
+        AMRAudit(sol,step,stage);
+      };
 
       InitLevelSet(mlSol0, psiName, psi);
       AMRAudit(mlSol0,0,"INITIAL");
+      CorrectPsiAMR(mlSol0,0,"INITIAL_AFTER_AMR_CORRECTION");
       // UpdateColorFunction(mlSol0, psiName, cName);
 
       
@@ -1040,6 +1057,8 @@ int main(int argc, char **argv) {
           enriched_reinit::Reinitialize(*mlsol0,psiName,m,X0,bbox,reinitOptions,axisymmetric != 0,axisCoordinate,x_min,x_max,interpolationAudit || boundaryTransportAudit.Enabled(t),reinitAMRAudit);
 
           BoundaryAudit(*mlsol0, t, "AFTER_REINIT");
+          CorrectPsiAMR(*mlsol0,t,"AFTER_REINIT_AMR_CORRECTION");
+          if(psiAmrCorrection) BoundaryAudit(*mlsol0,t,"AFTER_REINIT_AMR_CORRECTION");
 
 
           markers.GetCutElementPoints(*mlsol0, X0, X0Iel, inflow_markers);
@@ -1087,6 +1106,10 @@ int main(int argc, char **argv) {
         AMRAudit(*mlsol1,t,"AFTER_TRANSPORT");
         BoundaryAudit(*mlsol1, t, "AFTER_TRANSPORT");
         boundary_transport::AuditAfterProjection(*mlsol0,*mlsol1,bbox,psiName,levelF,vName,levelC,x_min,x_max,-dt,t,boundaryTransportAudit.Enabled(t));
+        // Keep D_ACTUAL_TRANSPORT_RAW genuinely raw; enforce before C update
+        // or any subsequent interface reconstruction/consumption.
+        CorrectPsiAMR(*mlsol1,t,"AFTER_TRANSPORT_AMR_CORRECTION");
+        if(psiAmrCorrection) BoundaryAudit(*mlsol1,t,"AFTER_TRANSPORT_AMR_CORRECTION");
         ProjectSolution(*mlsol0, *mlsol1, bbox, x_min, x_max, vName, levelC, levelC);
         ProjectSolution(*mlsol0, *mlsol1, bbox, x_min, x_max, pName, levelC, levelC);
         BoundaryAudit(

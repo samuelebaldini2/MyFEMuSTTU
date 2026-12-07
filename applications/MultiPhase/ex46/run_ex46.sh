@@ -35,7 +35,8 @@ LEVEL_OFFSET=2
 # Level-set reinitialization
 # ------------------------------------------------------------
 
-REINIT_METHOD="${REINIT_METHOD:-enriched-nodal}"
+REINIT_METHOD="closest-point"
+CLOSEST_POINT_MARKER_DENSITY=2
 
 # ------------------------------------------------------------
 # Time discretization

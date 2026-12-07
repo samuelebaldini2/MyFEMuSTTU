@@ -23,6 +23,8 @@
 #include "Mollifier.hpp"
 #include "MyVector.hpp"
 #include "ReinitProjectionStep.hpp"
+#include "ClosestPointReinitFemus.hpp"
+#include <set>
 
 using namespace femus;
 
@@ -49,7 +51,10 @@ class Reinit {
       unsigned solDof;
     };
 
-    void farFieldReinit(const std::vector<MyVector<double>> &markers) {
+    void farFieldReinit(const std::vector<MyVector<double>> &markers,
+                        const MyVector<int>* markerElements = nullptr,
+                        const std::vector<double>& xMin = {},
+                        const std::vector<double>& xMax = {}) {
 
       int my_rank, nprocs;
       MPI_Comm_rank(MPI_COMM_WORLD, &my_rank);
@@ -69,6 +74,11 @@ class Reinit {
       const unsigned solType = _mlSol.GetSolutionType(_name.c_str());
       const unsigned xType = 2u;
       int n_local = markers[0].end() - markers[0].begin();
+      const unsigned markerStride = dim + (markerElements ? 1u : 0u);
+      if(markerElements && (markerElements->begin()!=markers[0].begin() ||
+                            markerElements->end()!=markers[0].end() || solType!=2 ||
+                            (dim!=2 && dim!=3)))
+        throw std::runtime_error("ClosestPoint: inconsistent marker IDs or Q2 layout");
 
       // >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
       // compute query points
@@ -102,6 +112,21 @@ class Reinit {
       dof_pairs.end());
 
       const unsigned nq = dof_pairs.size();
+      // Match interfaceFieldReinit's selection: owned nodes incident to a leaf
+      // on the maximum mesh level. All other nodes retain far-field distances.
+      std::set<unsigned> closestPointDofs;
+      std::vector<closest_point_reinit::Query> closestPointQueries;
+      if(markerElements) {
+        for(unsigned e=offset;e<offsetp1;++e) {
+          if(msh.el->GetElementLevel(e)!=level) continue;
+          const unsigned n=msh.GetElementDofNumber(e,solType);
+          for(unsigned j=0;j<n;++j) {
+            unsigned id=msh.GetSolutionDof(j,e,solType);
+            if(id>=solOffset && id<solOffsetp1) closestPointDofs.insert(id);
+          }
+        }
+        closestPointQueries.reserve(closestPointDofs.size());
+      }
       // <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
 
       // >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
@@ -258,7 +283,7 @@ class Reinit {
             d2 += dist * dist;
           }
           if (sqrt(d2) - radius(iproc) <= S[iproc]) {
-            sendcounts[iproc] += dim;
+            sendcounts[iproc] += markerStride;
           }
         }
       }
@@ -296,6 +321,8 @@ class Reinit {
             for (int idim = 0; idim < dim; idim++) {
               sendbuf[fill_offset[iproc]++] = markers[idim][b + imarker];
             }
+            if(markerElements)
+              sendbuf[fill_offset[iproc]++] = static_cast<double>((*markerElements)[b+imarker]);
           }
         }
       }
@@ -307,13 +334,18 @@ class Reinit {
                     MPI_COMM_WORLD);
 
       // finally we reconstruct the received markers
-      const int total_markers_recv = total_recv / dim;
+      if(total_recv % markerStride) throw std::runtime_error("ClosestPoint malformed marker exchange");
+      const int total_markers_recv = total_recv / markerStride;
 
       std::vector<std::vector<double>> local_markers(
                                       dim, std::vector<double>(total_markers_recv));
-      for (int im = 0; im < total_markers_recv; ++im)
-        for (int d = 0; d < dim; ++d)
-          local_markers[d][im] = recvbuf[im * dim + d];
+      std::vector<int> localMarkerElements;
+      if(markerElements) localMarkerElements.resize(total_markers_recv);
+      for (int im = 0; im < total_markers_recv; ++im) {
+        for (unsigned d = 0; d < dim; ++d)
+          local_markers[d][im] = recvbuf[im * markerStride + d];
+        if(markerElements) localMarkerElements[im] = static_cast<int>(recvbuf[im*markerStride+dim]);
+      }
       // <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
 
       // >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
@@ -333,7 +365,10 @@ class Reinit {
         for (std::size_t a = 0; a < static_cast<std::size_t>(dim); ++a)
           p[a] = (*xv[a])(dof_pairs[i].meshDof);
 
-        auto knn_res = kdtree.knn(p, 1);
+        const bool polish = markerElements && closestPointDofs.count(dof_pairs[i].solDof);
+        // Use the same marker cloud; inspect up to 16 nearest available
+        // samples, keeping at most four distinct parent cells.
+        auto knn_res = kdtree.knn(p, polish ? 16u : 1u);
         const auto &idx = knn_res.first;
         const auto &dist2 = knn_res.second;
 
@@ -347,9 +382,26 @@ class Reinit {
         const double dist = std::sqrt(dist2[0]);
         double sign = ((*solVecR)(dof_pairs[i].solDof) > 0) ? 1.0 : -1.0;
 
-        solVecW->set(dof_pairs[i].solDof, dist * sign);
+        const unsigned dof = dof_pairs[i].solDof;
+        const double original=(*solVecR)(dof);
+        solVecW->set(dof, markerElements && original==0. ? 0. : dist*sign);
+        if(polish) {
+          closest_point_reinit::Query query{dof,p,{}};
+          std::set<unsigned> used;
+          // The first KDTree entry still defines the backup distance, even
+          // for an inflow marker (element=-1). Only real cells seed Newton.
+          for(std::size_t markerIndex:idx) {
+            const int e=localMarkerElements[markerIndex];
+            if(e<0 || !used.insert(static_cast<unsigned>(e)).second) continue;
+            query.seeds.push_back({static_cast<unsigned>(e),markers_aos[markerIndex]});
+            if(query.seeds.size()==4) break;
+          }
+          closestPointQueries.push_back(std::move(query));
+        }
       }
       solVecW->close();
+      if(markerElements)
+        closest_point_reinit::Polish(msh,*solVecR,*solVecW,closestPointQueries,xMin,xMax);
       // <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
     }
 

@@ -37,12 +37,14 @@ using namespace femus;
 // the Q1 fit; beta/interfaceWeight/bandWidth affect only the optional projection.
 enum class ReinitMethod {
   Geometric,
+  ClosestPoint,
   EnrichedNodal,
   EnrichedProjection
 };
 
 struct ReinitOptions {
   ReinitMethod method = ReinitMethod::Geometric;
+  unsigned closestPointMarkerDensity = 1;
   const double alpha = 1.;
   const double beta = 1.;
   const double interfaceWeight = 100.;
@@ -52,6 +54,7 @@ struct ReinitOptions {
 inline const char* ReinitMethodName(ReinitMethod method) {
   switch(method) {
     case ReinitMethod::Geometric: return "geometric";
+    case ReinitMethod::ClosestPoint: return "closest-point";
     case ReinitMethod::EnrichedNodal: return "enriched-nodal";
     case ReinitMethod::EnrichedProjection: return "enriched-projection";
   }
@@ -59,14 +62,23 @@ inline const char* ReinitMethodName(ReinitMethod method) {
 }
 
 // Returns true when the existing command-line loop should continue.
-// Advances i past the argument value only for --reinit-method.
+// Advances i past the value for recognized reinitialization options.
 inline bool ParseReinitOption(int argc, char** argv, int& i,
                              ReinitOptions& options) {
+  if(std::string(argv[i]) == "--closest-point-marker-density") {
+    if(i+1>=argc) throw std::invalid_argument("Missing --closest-point-marker-density value");
+    const std::string value=argv[++i];
+    if(value!="1" && value!="2" && value!="4")
+      throw std::invalid_argument("--closest-point-marker-density must be 1, 2 or 4");
+    options.closestPointMarkerDensity=static_cast<unsigned>(std::stoul(value));
+    return true;
+  }
   if(std::string(argv[i]) != "--reinit-method") return false;
   if(i + 1 >= argc)
     throw std::invalid_argument("Missing --reinit-method value");
   const std::string value = argv[++i];
   if(value == "geometric") options.method = ReinitMethod::Geometric;
+  else if(value == "closest-point") options.method = ReinitMethod::ClosestPoint;
   else if(value == "enriched-nodal" || value == "q1") options.method = ReinitMethod::EnrichedNodal;
   else if(value == "enriched-projection") options.method = ReinitMethod::EnrichedProjection;
   else throw std::invalid_argument("Invalid reinitialization method: " + value);
@@ -524,7 +536,7 @@ inline void ComputeQ1Multiplier(Mesh& mesh, NumericVector& original,
 inline void ReinitEnriched(MultiLevelSolution& sol, const std::string& psiName,
                     NumericVector& original, const ReinitOptions& o,
                     bool axisymmetric, double axisCoordinate) {
-  if(o.method == ReinitMethod::Geometric)
+  if(o.method == ReinitMethod::Geometric || o.method == ReinitMethod::ClosestPoint)
     throw std::invalid_argument("ReinitEnriched requires an enriched method");
   const double start=MPI_Wtime();
   MultiLevelMesh& mesh=*sol.GetMultilevelMesh();
@@ -584,9 +596,13 @@ inline void Reinitialize(MultiLevelSolution& sol,
                          bool axisymmetric,
                          double axisCoordinate,
                          const std::vector<double>& xMin = {},
-                         const std::vector<double>& xMax = {}) {
+                         const std::vector<double>& xMax = {},
+                         const MyVector<int>* markerElements = nullptr) {
   try {
-    const bool enriched = options.method != ReinitMethod::Geometric;
+    const bool closestPoint = options.method == ReinitMethod::ClosestPoint;
+    if(closestPoint && !markerElements)
+      throw std::invalid_argument("ClosestPoint reinit requires marker parent element IDs");
+    const bool enriched = options.method != ReinitMethod::Geometric && !closestPoint;
     std::unique_ptr<NumericVector> original;
     if(enriched) {
       const unsigned level = sol.GetMultilevelMesh()->GetNumberOfLevels() - 1;
@@ -600,8 +616,14 @@ inline void Reinitialize(MultiLevelSolution& sol,
     // Safeguarded geometric reconstruction shared by all three methods.
     {
       Reinit reinit(psiName, sol, mollifier);
-      reinit.farFieldReinit(markers);
-      reinit.interfaceFieldReinit(bbox,xMin,xMax);
+      if(closestPoint) {
+        // Reuse farFieldReinit's marker exchange and initial distance. The
+        // optional IDs enable marker-seeded closest-point polishing in place.
+        reinit.farFieldReinit(markers,markerElements,xMin,xMax);
+      } else {
+        reinit.farFieldReinit(markers);
+        reinit.interfaceFieldReinit(bbox,xMin,xMax);
+      }
       reinit.updateSolution();
     }
 

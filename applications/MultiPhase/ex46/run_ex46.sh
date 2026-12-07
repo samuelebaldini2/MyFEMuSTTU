@@ -35,7 +35,7 @@ LEVEL_OFFSET=2
 # Level-set reinitialization
 # ------------------------------------------------------------
 
-REINIT_METHOD="enriched-nodal"
+REINIT_METHOD="${REINIT_METHOD:-enriched-nodal}"
 
 # ------------------------------------------------------------
 # Time discretization
@@ -345,6 +345,7 @@ for uniform_levels in "${UNIFORM_LEVELS[@]}"; do
         --nprint "${NPRINT}" \
         --nreinit "${NREINIT}" \
         --reinit-method "${REINIT_METHOD}" \
+        --closest-point-marker-density "${CLOSEST_POINT_MARKER_DENSITY:-1}" \
         --psi-amr-correction "${PSI_AMR_CORRECTION:-on}" \
         --cut-detection boundary
 

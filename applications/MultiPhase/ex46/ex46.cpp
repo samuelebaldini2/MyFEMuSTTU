@@ -995,10 +995,21 @@ int main(int argc, char **argv) {
         //   }
         // }
 
-        markers.GetCutElementPoints(*mlsol0, X0, X0Iel, inflow_markers);
+        const bool closestPointStep = t % nReinit == 0 &&
+          reinitOptions.method == enriched_reinit::ReinitMethod::ClosestPoint;
+        if(closestPointStep && reinitOptions.closestPointMarkerDensity > 1) {
+          LevelSetMarkersCurved::Options dense;
+          dense.spacing /= reinitOptions.closestPointMarkerDensity;
+          dense.maxDepth += reinitOptions.closestPointMarkerDensity == 2 ? 1u : 2u;
+          dense.report = true;
+          LevelSetMarkersCurved reinitMarkers(psiName,dim,dense);
+          reinitMarkers.GetCutElementPoints(*mlsol0,X0,X0Iel,inflow_markers);
+        } else {
+          markers.GetCutElementPoints(*mlsol0,X0,X0Iel,inflow_markers);
+        }
 
         if(t % nReinit == 0) {
-          enriched_reinit::Reinitialize(*mlsol0,psiName,m,X0,bbox,reinitOptions,axisymmetric != 0,axisCoordinate,x_min,x_max);
+          enriched_reinit::Reinitialize(*mlsol0,psiName,m,X0,bbox,reinitOptions,axisymmetric != 0,axisCoordinate,x_min,x_max,closestPointStep ? &X0Iel : nullptr);
           CorrectPsiAMR(*mlsol0,t,"AFTER_REINIT_AMR_CORRECTION");
           markers.GetCutElementPoints(*mlsol0, X0, X0Iel, inflow_markers);
         }

@@ -78,13 +78,23 @@ inline bool minimum(const KKT&k,unsigned n,bool constrained){ // tangent-space H
   for(unsigned i=0;i<m;++i){if(a[i][i]<=0)return false;for(unsigned j=i+1;j<m;++j)for(unsigned z=i+1;z<m;++z)a[j][z]-=a[j][i]*a[i][z]/a[i][i];}return true;
 }
 inline void consider(Result&best,const Cell&c,const Point&q,const Point&p,bool stat,unsigned fixed,unsigned it,double res,const Options&o){auto e=c.eval(p);if(!std::isfinite(e.g)||std::abs(e.g)>o.tolerance)return;double d=norm(sub(e.x,q),c.dim);if(!std::isfinite(d))return;if(!best.valid||d<best.distance-8*std::numeric_limits<double>::epsilon()*c.h||(std::abs(d-best.distance)<=8*std::numeric_limits<double>::epsilon()*c.h&&stat&&!best.stationary)){best.valid=true;best.stationary=stat;best.xi=p;best.x=e.x;best.distance=d;best.levelResidual=std::abs(e.g);best.kktResidual=res;best.fixed=fixed;best.iterations=it;}}
+// Optional diagnostics do not change the Newton acceptance rules.
+enum class PolishStop { Converged, DegenerateGradient, Nonfinite, SecondOrder,
+                        IterationLimit, Singular, LineSearch };
+struct PolishDiagnostics {
+  PolishStop stop=PolishStop::Nonfinite;
+  unsigned outsideTrials=0;
+  bool finalOutside=false;
+};
 // Newton on one stratum (fixed reference coordinates are exactly +/-1).
-inline void polish(const Cell&c,const Point&q,Point p,const unsigned*free,unsigned n,bool constrained,Result&best,const Options&o){
-  auto init=system(c,q,p,0,free,n,constrained);double lambda=0,gg=0;if(constrained){for(unsigned i=0;i<n;++i){lambda-=init.F[i]*init.e.dg[free[i]];gg+=init.e.dg[free[i]]*init.e.dg[free[i]];}if(gg<1.e-28)return;lambda/=gg;}
-  for(unsigned it=0;it<=o.maxIterations;++it){auto k=system(c,q,p,lambda,free,n,constrained);if(!std::isfinite(k.merit))return;double res=std::sqrt(k.merit);if(res<=o.tolerance&&std::abs(k.e.g)<=o.tolerance){if(minimum(k,n,constrained))consider(best,c,q,p,true,c.dim-n,it,res,o);return;}if(it==o.maxIterations)return;
-    bool accepted=false;for(unsigned mode=0;mode<2&&!accepted;++mode){auto K=mode?system(c,q,p,lambda,free,n,constrained,true):k;double rhs[4]={},step[4]={};unsigned size=n+unsigned(constrained);for(unsigned i=0;i<size;++i)rhs[i]=-K.F[i];if(!linearSolve(K.A,rhs,size,step))continue;double a=1.;for(unsigned i=0;i<n;++i)if(std::abs(step[i])>o.maxStep)a=std::min(a,o.maxStep/std::abs(step[i]));
-      for(unsigned bt=0;bt<=o.maxBacktracks;++bt,a*=.5){Point t=p;bool inside=true;for(unsigned i=0;i<n;++i){unsigned j=free[i];t[j]+=a*step[i];if(t[j]<-1-1.e-14||t[j]>1+1.e-14)inside=false;t[j]=std::max(-1.,std::min(1.,t[j]));}if(!inside)continue;double l=lambda+(constrained?a*step[n]:0);auto trial=system(c,q,t,l,free,n,constrained);if(trial.merit<k.merit){p=t;lambda=l;accepted=true;break;}}
-    }if(!accepted)return;
+inline void polish(const Cell&c,const Point&q,Point p,const unsigned*free,unsigned n,bool constrained,Result&best,const Options&o,PolishDiagnostics* report=nullptr){
+  if(report) *report=PolishDiagnostics{};
+  auto stop=[&](PolishStop why){if(report)report->stop=why;};
+  auto init=system(c,q,p,0,free,n,constrained);double lambda=0,gg=0;if(constrained){for(unsigned i=0;i<n;++i){lambda-=init.F[i]*init.e.dg[free[i]];gg+=init.e.dg[free[i]]*init.e.dg[free[i]];}if(gg<1.e-28){stop(PolishStop::DegenerateGradient);return;}lambda/=gg;}
+  for(unsigned it=0;it<=o.maxIterations;++it){auto k=system(c,q,p,lambda,free,n,constrained);if(!std::isfinite(k.merit)){stop(PolishStop::Nonfinite);return;}double res=std::sqrt(k.merit);if(res<=o.tolerance&&std::abs(k.e.g)<=o.tolerance){if(minimum(k,n,constrained)){consider(best,c,q,p,true,c.dim-n,it,res,o);stop(PolishStop::Converged);}else stop(PolishStop::SecondOrder);return;}if(it==o.maxIterations){stop(PolishStop::IterationLimit);return;}
+    bool accepted=false,solved=false,outside=false;for(unsigned mode=0;mode<2&&!accepted;++mode){auto K=mode?system(c,q,p,lambda,free,n,constrained,true):k;double rhs[4]={},step[4]={};unsigned size=n+unsigned(constrained);for(unsigned i=0;i<size;++i)rhs[i]=-K.F[i];if(!linearSolve(K.A,rhs,size,step))continue;solved=true;double a=1.;for(unsigned i=0;i<n;++i)if(std::abs(step[i])>o.maxStep)a=std::min(a,o.maxStep/std::abs(step[i]));
+      for(unsigned bt=0;bt<=o.maxBacktracks;++bt,a*=.5){Point t=p;bool inside=true;for(unsigned i=0;i<n;++i){unsigned j=free[i];t[j]+=a*step[i];if(t[j]<-1-1.e-14||t[j]>1+1.e-14)inside=false;t[j]=std::max(-1.,std::min(1.,t[j]));}if(!inside){outside=true;if(report)++report->outsideTrials;continue;}double l=lambda+(constrained?a*step[n]:0);auto trial=system(c,q,t,l,free,n,constrained);if(trial.merit<k.merit){p=t;lambda=l;accepted=true;break;}}
+    }if(!accepted){if(report)report->finalOutside=outside;stop(solved?PolishStop::LineSearch:PolishStop::Singular);return;}
   }
 }
 // Enumerate interiors, faces, edges and vertices; choose smallest feasible result.

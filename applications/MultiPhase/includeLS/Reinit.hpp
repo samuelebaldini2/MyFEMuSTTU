@@ -114,7 +114,7 @@ class Reinit {
       const unsigned nq = dof_pairs.size();
       // Match interfaceFieldReinit's selection: owned nodes incident to a leaf
       // on the maximum mesh level. All other nodes retain far-field distances.
-      std::set<unsigned> closestPointDofs;
+      std::set<unsigned> closestPointDofs, closestPointLocalCutDofs;
       std::vector<closest_point_reinit::Query> closestPointQueries;
       if(markerElements) {
         for(unsigned e=offset;e<offsetp1;++e) {
@@ -125,6 +125,19 @@ class Reinit {
             if(id>=solOffset && id<solOffsetp1) closestPointDofs.insert(id);
           }
         }
+        // Diagnostic only: mark owned nodes of locally sampled cut cells.
+        // A cut cell owned by another rank is not included in this counter.
+        std::set<unsigned> localCutCells;
+        for(unsigned j=markerElements->begin();j<markerElements->end();++j) {
+          const int e=(*markerElements)[j];
+          if(e>=0 && static_cast<unsigned>(e)>=offset && static_cast<unsigned>(e)<offsetp1)
+            localCutCells.insert(static_cast<unsigned>(e));
+        }
+        for(unsigned e:localCutCells)
+          for(unsigned j=0;j<msh.GetElementDofNumber(e,solType);++j) {
+            const unsigned id=msh.GetSolutionDof(j,e,solType);
+            if(id>=solOffset && id<solOffsetp1) closestPointLocalCutDofs.insert(id);
+          }
         closestPointQueries.reserve(closestPointDofs.size());
       }
       // <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
@@ -387,6 +400,7 @@ class Reinit {
         solVecW->set(dof, markerElements && original==0. ? 0. : dist*sign);
         if(polish) {
           closest_point_reinit::Query query{dof,p,{}};
+          query.localCut=closestPointLocalCutDofs.count(dof)!=0;
           std::set<unsigned> used;
           // The first KDTree entry still defines the backup distance, even
           // for an inflow marker (element=-1). Only real cells seed Newton.
@@ -400,8 +414,30 @@ class Reinit {
         }
       }
       solVecW->close();
-      if(markerElements)
-        closest_point_reinit::Polish(msh,*solVecR,*solVecW,closestPointQueries,xMin,xMax);
+      if(markerElements) {
+        // Lazy expansion only for nodes for which the first KKT pass failed.
+        // Retain the first-pass candidates, add up to 12 total distinct cells.
+        // Dense clouds can put all 64 nearest markers in one cell, so grow
+        // the search to at most 512 available samples if necessary.
+        auto expandClosestPointSeeds = [&](const closest_point_reinit::Query& q) {
+          std::vector<closest_point_reinit::Seed> extra;
+          std::set<unsigned> used;
+          for(const auto& seed:q.seeds) used.insert(seed.element);
+          for(unsigned k=64;k<=512 && used.size()<12;k*=2) {
+            const auto candidates=kdtree.knn(q.point,k);
+            for(std::size_t j:candidates.first) {
+              const int e=localMarkerElements[j];
+              if(e<0 || !used.insert(static_cast<unsigned>(e)).second) continue;
+              extra.push_back({static_cast<unsigned>(e),markers_aos[j]});
+              if(used.size()>=12) break;
+            }
+            if(candidates.first.size()<k) break;
+          }
+          return extra;
+        };
+        closest_point_reinit::Polish(msh,*solVecR,*solVecW,closestPointQueries,
+                                    xMin,xMax,expandClosestPointSeeds);
+      }
       // <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
     }
 

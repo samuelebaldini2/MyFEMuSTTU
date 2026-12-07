@@ -2,89 +2,7 @@
 
 #include "TwoPhaseQuadrature.hpp"
 
-bool IsPhasePresentOnFace(Mesh& msh, NumericVector& psi, const unsigned psiType, const unsigned iel, const unsigned iface, const bool P1) {
-  const unsigned nFaceDof = msh.GetElementFaceDofNumber(iel, iface, psiType);
-
-  std::vector<double> facePsi(nFaceDof);
-
-  const double sign = P1 ? 1. : -1.;
-
-  bool allZero = true;
-
-  for(unsigned i = 0; i < nFaceDof; ++i) {
-    const unsigned localDof = msh.GetLocalFaceVertexIndex(iel, iface, i);
-
-    const unsigned globalDof = msh.GetSolutionDof(localDof, iel, psiType);
-
-    facePsi[i] = sign * psi(globalDof);
-
-    if(!std::isfinite(facePsi[i])) {
-      std::cerr << "Nonfinite face level set" << ", element = " << iel << ", face = " << iface << std::endl;
-
-      MPI_Abort(MPI_COMM_WORLD, 1);
-    }
-
-    // A strictly positive nodal value is sufficient.
-    if(facePsi[i] != 0.) allZero = false;
-  }
-
-  for(const double value : facePsi) {
-    if(value > 0.) return true;
-  }
-
-  if(allZero) return false;
-
-  // QUAD9: exact maximum of the quadratic edge polynomial.
-  if(msh.GetDimension() == 2 && nFaceDof == 3) {
-    const long double f0 = facePsi[0];
-    const long double f1 = facePsi[1];
-    const long double fm = facePsi[2];
-
-    // p(xi) = a*xi^2 + b*xi + c, xi in [-1,1].
-    const long double a = 0.5L * (f0 + f1) - fm;
-    const long double b = 0.5L * (f1 - f0);
-    const long double c = fm;
-
-    long double maximum = std::max(f0, f1);
-
-    if(a < 0.) {
-      const long double xi = -b / (2.L * a);
-
-      if(xi > -1.L && xi < 1.L) {
-        const long double value = (a * xi + b) * xi + c;
-
-        maximum = std::max(maximum, value);
-      }
-    }
-
-    return maximum > 0.L;
-  }
-
-  // HEX27: polynomial classification of the QUAD9 face.
-  if(msh.GetDimension() == 3 && nFaceDof == 9) {
-    CutFemLevelSetData faceData(QUAD, facePsi, 12);
-
-    if(faceData.GetPhase() == -1) return false;
-
-    const auto& bernstein = faceData.GetBernsteinCoefficients();
-
-    if(*std::max_element(bernstein.begin(), bernstein.end()) <= 0.L) {
-      return false;
-    }
-
-    // Retain connectivity in uncertified cases.
-    // Avoid deleting potentially physical interfaces.
-    return true;
-  }
-
-  std::cerr << "Unsupported face geometry" << ", element = " << iel << ", face DOFs = " << nFaceDof << std::endl;
-
-  MPI_Abort(MPI_COMM_WORLD, 1);
-
-  return false;
-}
-
-std::unique_ptr<NumericVector> ComputePressureGPAnchoredElements(MultiLevelSolution& mlSol, const std::string& CName, const bool P1, const unsigned level, const unsigned levelC, const std::string* geometricPsiName = nullptr)  {
+std::unique_ptr<NumericVector> ComputePressureGPAnchoredElements(MultiLevelSolution& mlSol, const std::string& CName, const bool P1, const unsigned level, const unsigned levelC)  {
   Mesh* msh = mlSol.GetMultilevelMesh()->GetLevel(level);
   elem* el = msh->el;
 
@@ -95,18 +13,6 @@ std::unique_ptr<NumericVector> ComputePressureGPAnchoredElements(MultiLevelSolut
 
   Solution* sol = mlSol.GetSolutionLevel(level);
   NumericVector* solC = sol->_Sol[cIndex];
-
-  NumericVector* solPsi = nullptr;
-
-  unsigned psiType = 0;
-
-  if(geometricPsiName != nullptr) {
-    const unsigned psiIndex = mlSol.GetIndex(geometricPsiName->c_str());
-
-    psiType = mlSol.GetSolutionType(psiIndex);
-
-    solPsi = sol->_Sol[psiIndex];
-  }
 
   auto flag = [&](const unsigned ielLevel, const double C) -> bool {
     if(ielLevel != levelC) return false;
@@ -234,10 +140,6 @@ std::unique_ptr<NumericVector> ComputePressureGPAnchoredElements(MultiLevelSolut
 
           bool gpFace =eFlag2 > 0 &&(eFlag1 == 2 || eFlag2 == 2);
 
-          if(gpFace && solPsi != nullptr) {
-            gpFace = IsPhasePresentOnFace(*msh,*solPsi,psiType,iel,iface,P1);
-          }
-
           if(!gpFace) continue;
 
           if(anchored2 == 0) {
@@ -269,8 +171,7 @@ std::unique_ptr<NumericVector> ComputePressureGPAnchoredElements(MultiLevelSolut
   return gpAnchored;
 }
 
-// void ReclassifyUnsupportedPressureCells(MultiLevelSolution& mlSol, const std::string& CName, const unsigned level, const unsigned levelC, NumericVector* targetFlags = nullptr) {
-void ReclassifyUnsupportedPressureCells(MultiLevelSolution& mlSol, const std::string& CName, const unsigned level, const unsigned levelC, NumericVector* targetFlags = nullptr, const std::string* geometricPsiName = nullptr) {
+void ReclassifyUnsupportedPressureCells(MultiLevelSolution& mlSol, const std::string& CName, const unsigned level, const unsigned levelC) {
   Mesh* msh = mlSol.GetMultilevelMesh()->GetLevel(level);
 
   const unsigned iproc = msh->processor_id();
@@ -280,12 +181,8 @@ void ReclassifyUnsupportedPressureCells(MultiLevelSolution& mlSol, const std::st
   Solution* sol = mlSol.GetSolutionLevel(level);
   NumericVector* solC = sol->_Sol[cIndex];
 
-  // auto anchoredP1 = ComputePressureGPAnchoredElements(mlSol, CName, true, level, levelC);
-  // auto anchoredP2 = ComputePressureGPAnchoredElements(mlSol, CName, false, level, levelC);
-
-  auto anchoredP1 = ComputePressureGPAnchoredElements(mlSol, CName, true, level, levelC, geometricPsiName);
-
-  auto anchoredP2 = ComputePressureGPAnchoredElements(mlSol, CName, false, level, levelC, geometricPsiName);
+  auto anchoredP1 = ComputePressureGPAnchoredElements(mlSol, CName, true, level, levelC);
+  auto anchoredP2 = ComputePressureGPAnchoredElements(mlSol, CName, false, level, levelC);
 
   unsigned localToP1 = 0;
   unsigned localToP2 = 0;
@@ -323,16 +220,11 @@ void ReclassifyUnsupportedPressureCells(MultiLevelSolution& mlSol, const std::st
   MPI_Allreduce(localCounts, globalCounts, 3, MPI_UNSIGNED, MPI_SUM, PETSC_COMM_WORLD);
 
   if(iproc == 0) {
-    std::cout << "Pressure cell reclassification:" << " mesh level = " << level << ", refinement level = " << levelC << ", connectivity = " << (geometricPsiName != nullptr ? "geometric" : "ghost penalty") << ", correction = " << (targetFlags != nullptr ? "level set" : "pressure") << ", to P1 = " << globalCounts[0] << ", to P2 = " << globalCounts[1] << ", ambiguous = " << globalCounts[2] << std::endl;
+    std::cout << "Pressure cell reclassification:" << " mesh level = " << level << ", refinement level = " << levelC << ", connectivity = ghost penalty, correction = pressure" << ", to P1 = " << globalCounts[0] << ", to P2 = " << globalCounts[1] << ", ambiguous = " << globalCounts[2] << std::endl;
   }
 
   if(globalCounts[2] > 0) {
-    if(targetFlags == nullptr) {
-      throw std::runtime_error("Cannot reclassify cut cells unsupported in both phases.");
-    }
-    else if(iproc == 0) {
-      std::cout << "WARNING: skipping ambiguous geometric cells = " << globalCounts[2] << std::endl;
-    }
+    throw std::runtime_error("Cannot reclassify cut cells unsupported in both phases.");
   }
 
   for(unsigned iel = msh->_elementOffset[iproc]; iel < msh->_elementOffset[iproc + 1]; ++iel) {
@@ -347,37 +239,15 @@ void ReclassifyUnsupportedPressureCells(MultiLevelSolution& mlSol, const std::st
     const bool unsupportedP1 = ((*anchoredP1)(iel) < 0.5);
     const bool unsupportedP2 = ((*anchoredP2)(iel) < 0.5);
 
-    // if(unsupportedP1 && !unsupportedP2) {
-    //   solC->set(iel, 0.0);
-    // }
-    // else if(unsupportedP2 && !unsupportedP1) {
-    //   solC->set(iel, 1.0);
-    // }
     if(unsupportedP1 && !unsupportedP2) {
-      if(targetFlags != nullptr) {
-        targetFlags->set(iel, -1.);
-      }
-      else {
-        solC->set(iel, 0.);
-      }
+      solC->set(iel, 0.);
     }
     else if(unsupportedP2 && !unsupportedP1) {
-      if(targetFlags != nullptr) {
-        targetFlags->set(iel, 1.);
-      }
-      else {
-        solC->set(iel, 1.);
-      }
+      solC->set(iel, 1.);
     }
   }
 
-  // solC->close();
-  if(targetFlags != nullptr) {
-    targetFlags->close();
-  }
-  else {
-    solC->close();
-  }
+  solC->close();
 }
 
 void SetUnphysicalPressureDofs(MultiLevelSolution& mlSol, const std::string& CName, const std::vector<std::string>& PName, const unsigned level0, const unsigned level1, const std::vector<double>& xtarget, const bool fixPressureAtOnePoint) {

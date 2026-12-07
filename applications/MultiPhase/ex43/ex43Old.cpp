@@ -173,7 +173,7 @@ int main(int argc, char **argv) {
   const ElemType elementType = (requestedDim == 2) ? QUAD9 : HEX27;
 
   const SimulationConfig cfg =
-    GetSimulationConfig(simulation, requestedDim);
+    GetSimulationConfig(simulation, requestedDim, false, false);
 
   MultiphasePhysicalProperties properties = cfg.properties;
 
@@ -449,7 +449,8 @@ int main(int argc, char **argv) {
       mlsol0->AttachSetBoundaryConditionFunction(SetBoundaryCondition);
       mlsol0->GenerateBdc("All");
 
-      LevelSetDiagnostics diagnostics = ComputeLevelSetDiagnostics(*mlsol0, psiName, vName, pName, levelC, simulation);
+      ProlongVelocityAndPressureToFineLevel(*mlsol0, vName, pName, levelC);
+      LevelSetDiagnostics diagnostics = ComputeLevelSetDiagnostics(*mlsol0, psiName, vName, simulation, cfg, false, false, cfg.x_min[0], {});
 
       const unsigned w = 24;
 
@@ -735,7 +736,8 @@ int main(int argc, char **argv) {
             uNew->close();
           }
 
-          final_diagnostics = ComputeLevelSetDiagnostics(*mlsol0, psiName, vName, pName, levelC, simulation);
+          ProlongVelocityAndPressureToFineLevel(*mlsol0, vName, pName, levelC);
+          final_diagnostics = ComputeLevelSetDiagnostics(*mlsol0, psiName, vName, simulation, cfg, false, false, cfg.x_min[0], {});
 
           VTKWriter vtkIO(mlsol0);
           vtkIO.Write(levelF, ls_outputdir, "biquadratic", variablesToBePrinted, t / 1);
@@ -836,7 +838,8 @@ int main(int argc, char **argv) {
 
         for(unsigned i = 0; i < cfw.size(); i++) cfw[i]->ClearMap();
 
-        LevelSetDiagnostics diagnostics = ComputeLevelSetDiagnostics(*mlsol1, psiName, vName, pName, levelC, simulation);
+        ProlongVelocityAndPressureToFineLevel(*mlsol1, vName, pName, levelC);
+        LevelSetDiagnostics diagnostics = ComputeLevelSetDiagnostics(*mlsol1, psiName, vName, simulation, cfg, false, false, cfg.x_min[0], {});
         PrintLevelSetDiagnostics(diagnostics, iproc, time, diagnosticsFile);
 
         // Export solution to VTK (selected levels)

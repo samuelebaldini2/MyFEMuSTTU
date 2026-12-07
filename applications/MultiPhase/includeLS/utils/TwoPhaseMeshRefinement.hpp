@@ -205,59 +205,6 @@ void FlagFinestMeshLevel(MultiLevelMesh & mlMsh, MyVector<unsigned> &XIel) {
   msh.el->SetRefinedElementNumber(globalRefined);
 }
 
-unsigned CheckCutCellRefinementBand(MultiLevelSolution& mlSol, const std::string& cName, const unsigned level) {
-  Mesh& msh = *mlSol.GetMultilevelMesh()->GetLevel(level);
-
-  const unsigned iproc = msh.processor_id();
-
-  const unsigned cIndex = mlSol.GetIndex(cName.c_str());
-
-  auto* solC = mlSol.GetSolutionLevel(level)->_Sol[cIndex];
-
-  unsigned localInvalid = 0;
-
-  for(unsigned iel = msh._elementOffset[iproc];
-  iel < msh._elementOffset[iproc + 1]; ++iel) {
-    if(std::fabs((*solC)(iel) - 0.5) >= 0.1) continue;
-
-    const unsigned ielLevel = msh.el->GetElementLevel(iel);
-
-    bool invalid = false;
-
-    if(ielLevel != level) {
-      std::cerr << "CUT CELL OUTSIDE REFINEMENT BAND" << ", rank = " << iproc << ", element = " << iel << ", element level = " << ielLevel << ", expected level = " << level << std::endl;
-
-      invalid = true;
-    }
-
-    for(unsigned iface = 0;
-    iface < msh.GetElementFaceNumber(iel);
-    ++iface) {
-      // FEMuS convention:
-      // boundary index == 0 identifies an internal
-      // nonconforming AMR boundary.
-
-      if(msh.el->GetBoundaryIndex(iel, iface) == 0) {
-        std::cerr << "CUT CELL ON AMR BOUNDARY" << ", rank = " << iproc << ", element = " << iel << ", face = " << iface << ", element level = " << ielLevel << std::endl;
-
-        invalid = true;
-      }
-    }
-
-    if(invalid) ++localInvalid;
-  }
-
-  unsigned globalInvalid = 0;
-
-  MPI_Allreduce(&localInvalid, &globalInvalid, 1, MPI_UNSIGNED, MPI_SUM, MPI_COMM_WORLD);
-
-  if(iproc == 0) {
-    std::cout << "Cut-cell refinement-band violations:" << " level = " << level << ", cells = " << globalInvalid << std::endl;
-  }
-
-  return globalInvalid;
-}
-
 double GetMaxElementH(Mesh* msh, const unsigned level) {
   const unsigned dim = msh->GetDimension();
   const unsigned iproc = msh->processor_id();

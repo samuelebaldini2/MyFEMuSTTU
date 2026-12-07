@@ -2,6 +2,44 @@
 
 #include "TwoPhaseCommon.hpp"
 
+// Explicitly prepare the finest-level velocity and pressure fields. This is
+// the same coarse-to-fine transfer formerly hidden in physical diagnostics.
+// It changes only the current velocity/pressure vectors on finer levels.
+inline void ProlongVelocityAndPressureToFineLevel(
+    MultiLevelSolution& mlSol,
+    const std::vector<std::string>& velocityName,
+    const std::vector<std::string>& pressureName,
+    const unsigned velocityLevel) {
+  MultiLevelMesh& mlMsh = *mlSol.GetMultilevelMesh();
+  if(!mlMsh.GetNumberOfLevels()) throw std::runtime_error("Cannot prolong fields on an empty mesh");
+  const unsigned level = mlMsh.GetNumberOfLevels()-1u;
+  const unsigned dim = mlMsh.GetLevel(level)->GetDimension();
+  if(velocityLevel > level || velocityName.size() != dim || pressureName.size() != 2u)
+    throw std::runtime_error("Invalid velocity/pressure prolongation layout");
+  std::vector<unsigned> velocityIndex(dim), pressureIndex(2);
+  for(unsigned d = 0; d < dim; ++d) velocityIndex[d] = mlSol.GetIndex(velocityName[d].c_str());
+  for(unsigned p = 0; p < 2; ++p) pressureIndex[p] = mlSol.GetIndex(pressureName[p].c_str());
+  const unsigned velocityType = mlSol.GetSolutionType(velocityIndex[0]);
+  const unsigned pressureType = mlSol.GetSolutionType(pressureIndex[0]);
+  for(unsigned d = 1; d < dim; ++d)
+    if(mlSol.GetSolutionType(velocityIndex[d]) != velocityType)
+      throw std::runtime_error("Velocity prolongation requires a common FE type");
+  if(mlSol.GetSolutionType(pressureIndex[1]) != pressureType)
+    throw std::runtime_error("Pressure prolongation requires a common FE type");
+
+  for(unsigned l = velocityLevel; l < level; ++l) {
+    Solution* sol_l = mlSol.GetSolutionLevel(l);
+    Solution* sol_lp1 = mlSol.GetSolutionLevel(l+1u);
+    Mesh* msh_lp1 = mlMsh.GetLevel(l+1u);
+    SparseMatrix* Pv = msh_lp1->GetCoarseToFineProjection(velocityType);
+    SparseMatrix* Pp = msh_lp1->GetCoarseToFineProjection(pressureType);
+    for(unsigned d = 0; d < dim; ++d)
+      sol_lp1->_Sol[velocityIndex[d]]->matrix_mult(*(sol_l->_Sol[velocityIndex[d]]), *Pv);
+    for(unsigned p = 0; p < 2; ++p)
+      sol_lp1->_Sol[pressureIndex[p]]->matrix_mult(*(sol_l->_Sol[pressureIndex[p]]), *Pp);
+  }
+}
+
 void GetSolutionGradient(MultiLevelSolution & mlSol, const std::string & solName, std::vector<std::string> &gradSolName) {
   MultiLevelMesh &mlMsh = *mlSol.GetMultilevelMesh();
   const unsigned level = mlMsh.GetNumberOfLevels() - 1u;

@@ -44,12 +44,6 @@ class Reinit {
       _mlSol1.Initialize("All");
     }
 
-    // The audit reads the actual temporary distance field, before Sigmoid.
-    NumericVector& WorkingField() {
-      const unsigned level=_mlSol1.GetMultilevelMesh()->GetNumberOfLevels()-1u;
-      return *_mlSol1.GetLevel(level)->_Sol[_mlSol1.GetIndex("Psi")];
-    }
-
     struct DofPair {
       unsigned meshDof;
       unsigned solDof;
@@ -359,7 +353,7 @@ class Reinit {
       // <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
     }
 
-    void interfaceFieldReinit(BBoxToIel &bbox, const std::vector<double>& xMin = {}, const std::vector<double>& xMax = {}, const bool audit = false) {
+    void interfaceFieldReinit(BBoxToIel &bbox, const std::vector<double>& xMin = {}, const std::vector<double>& xMax = {}) {
       using namespace reinit_projection;
       int rank;
       MPI_Comm_rank(MPI_COMM_WORLD,&rank);
@@ -510,7 +504,6 @@ class Reinit {
         activeIds.swap(nextIds);
         localActive=activeIds.size();
         MPI_Allreduce(&localActive,&globalActive,1,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
-        if(audit && !rank) std::cout << "[ReinitProjection] evaluation=" << iteration << " active=" << globalActive << std::endl;
         if(!globalActive) break;
         for(unsigned d=0;d<dim;++d) X1[d].buildFromLocal(next[d]);
       }

@@ -5,7 +5,6 @@
 #include "utils/TwoPhasePressure.hpp"
 #include "utils/TwoPhaseColorFunction.hpp"
 #include "utils/TwoPhaseMeshRefinement.hpp"
-#include "utils/TwoPhaseInterfaceCorrection.hpp"
 #include "utils/TwoPhaseVelocity.hpp"
 #include "utils/TwoPhaseMarkerPoints.hpp"
 #include "utils/TwoPhaseTransport.hpp"
@@ -16,4 +15,3 @@
 #include "utils/TwoPhaseConvergence.hpp"
 #include "utils/TwoPhaseBurstingBubble.hpp"
 #include "utils/TwoPhaseParasiticCurrents.hpp"
-#include "utils/TwoPhaseBoundaryDiagnostics.hpp"

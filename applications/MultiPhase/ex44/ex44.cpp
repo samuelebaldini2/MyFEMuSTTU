@@ -480,7 +480,6 @@ int main(int argc, char **argv) {
       mlsol0->AttachSetBoundaryConditionFunction(SetBoundaryCondition);
       mlsol0->GenerateBdc("All");
 
-      // LevelSetDiagnostics diagnostics = ComputeLevelSetDiagnostics(*mlsol0, psiName, vName, pName, levelC, simulation, cfg, symmetric, axisymmetric, axisCoordinate, symmetryCoordinates);
 
       const unsigned w = 24;
 
@@ -846,7 +845,8 @@ int main(int argc, char **argv) {
             uNew->close();
           }
 
-          final_diagnostics = ComputeLevelSetDiagnostics(*mlsol0, psiName, vName, pName, levelC, simulation, cfg, symmetric, axisymmetric, axisCoordinate, symmetryCoordinates);
+          ProlongVelocityAndPressureToFineLevel(*mlsol0, vName, pName, levelC);
+          final_diagnostics = ComputeLevelSetDiagnostics(*mlsol0, psiName, vName, simulation, cfg, symmetric, axisymmetric, axisCoordinate, symmetryCoordinates);
 
           VTKWriter vtkIO(mlsol0);
           vtkIO.Write(levelF, ls_outputdir, "biquadratic", variablesToBePrinted, t / nPrint);
@@ -949,7 +949,8 @@ int main(int argc, char **argv) {
         for (unsigned i = 0; i < cfw.size(); i++) cfw[i]->ClearMap();
         for (unsigned i = 0; i < cfwLS.size(); i++) if(cfwLS[i] != nullptr) cfwLS[i]->ClearCache();
 
-        LevelSetDiagnostics diagnostics = ComputeLevelSetDiagnostics(*mlsol1, psiName, vName, pName, levelC, simulation, cfg, symmetric, axisymmetric, axisCoordinate, symmetryCoordinates);
+        ProlongVelocityAndPressureToFineLevel(*mlsol1, vName, pName, levelC);
+        LevelSetDiagnostics diagnostics = ComputeLevelSetDiagnostics(*mlsol1, psiName, vName, simulation, cfg, symmetric, axisymmetric, axisCoordinate, symmetryCoordinates);
         PrintLevelSetDiagnostics(diagnostics, iproc, time, diagnosticsFile);
 
         if (simulation == SimulationCase::BB) {

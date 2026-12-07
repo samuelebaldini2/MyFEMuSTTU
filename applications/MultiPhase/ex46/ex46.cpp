@@ -53,9 +53,7 @@ using namespace femus;
 bool printdb = false;
 
 #include "../includeLS/Utils.hpp"
-#include "../includeLS/utils/TwoPhaseBoundaryTransport.hpp"
 #include "../includeLS/EnrichedReinit.hpp"
-#include "../includeLS/utils/TwoPhaseAMRDiagnostics.hpp"
 #include "../includeLS/utils/TwoPhaseAMRCorrection.hpp"
 
 std::vector<std::vector<std::vector < std::vector < std::pair < unsigned, double> > > > > PMatrix(6); //projection matrix between elements;
@@ -150,9 +148,6 @@ int main(int argc, char **argv) {
   //   ProfilerStart("profiling.prof");
 
   SimulationArgs args;
-  bool boundarySnapshotAudit = false;
-  boundary_transport::AuditSchedule boundaryTransportAudit;
-  boundary_transport::AuditSchedule amrAuditSchedule;
   bool psiAmrCorrection = true;
   enriched_reinit::ReinitOptions reinitOptions;
   TwoPhaseCutDetection() = CutFemLevelSetData::Detection::Boundary;
@@ -169,22 +164,6 @@ int main(int argc, char **argv) {
         continue;
       }
       if(option == "--help" || option == "-h") std::cout << "  --psi-amr-correction on|off (default on)\n";
-      if(option == "--amr-audit-steps") {
-        if(i+1 >= argc) throw std::invalid_argument("Missing --amr-audit-steps value.");
-        amrAuditSchedule = boundary_transport::ParseAuditSchedule(argv[++i]);
-        continue;
-      }
-      if(option == "--help" || option == "-h") std::cout << "  --amr-audit-steps off|all|N[,N...] (default off)\n";
-      if(option == "--boundary-transport-audit-steps") {
-        if(i+1 >= argc) throw std::invalid_argument("Missing --boundary-transport-audit-steps value.");
-        boundaryTransportAudit = boundary_transport::ParseAuditSchedule(argv[++i]);
-        continue;
-      }
-      if(option == "--help" || option == "-h") std::cout << "  --boundary-transport-audit-steps off|all|N[,N...] (default off)\n";
-      if(option == "--boundary-audit") { boundarySnapshotAudit = true; continue; }
-      if(option == "--help" || option == "-h") std::cout << "  --boundary-audit (write all boundary snapshots; default off)\n";
-      if(option == "--interpolation-audit") { interpolationAudit = true; continue; }
-      if(option == "--help" || option == "-h") std::cout << "  --interpolation-audit (print every interpolation audit)\n";
       if(option == "--cut-detection") {
         if(i+1 >= argc) throw std::invalid_argument("Missing --cut-detection value.");
         TwoPhaseCutDetection() = CutFemLevelSetData::ParseDetection(argv[++i]);
@@ -503,55 +482,14 @@ int main(int argc, char **argv) {
 
       Boundary zero_bd;
 
-      bool boundaryAuditStarted = false;
-
-      const std::string boundaryAuditPrefix =
-          "boundary_audit_LC" + std::to_string(levelC) +
-          "_LF" + std::to_string(levelF) +
-          "_NS" + std::to_string(nSteps);
-
-      auto BoundaryAudit = [&](
-          MultiLevelSolution& sol,
-          const unsigned step,
-          const std::string& stage,
-          const bool reset = false) {
-
-        if(!boundarySnapshotAudit && !boundaryTransportAudit.Enabled(step)) return;
-
-        CheckBoundaryInterfaceGeneration(
-            sol,
-            psiName,
-            x_min,
-            x_max,
-            step,
-            stage,
-            boundaryAuditPrefix,
-            reset || !boundaryAuditStarted);
-        boundaryAuditStarted = true;
-      };
-
-      amr_diagnostics::Audit amrAudit("amr_consistency_LC"+std::to_string(levelC)+
-          "_LF"+std::to_string(levelF)+"_NS"+std::to_string(nSteps));
-      auto AMRAudit = [&](MultiLevelSolution& sol, const unsigned step, const char* stage, BBoxToIel* identity = nullptr) {
-        if(!amrAuditSchedule.Enabled(step)) return;
-        auto& psiField=*sol.GetLevel(levelF)->_Sol[sol.GetIndex(psiName.c_str())];
-        amrAudit.Check(sol,psiName,psiField,levelF,x_min,x_max,step,stage,"PSI",identity);
-      };
-      // Enforcement must not depend on the diagnostic schedule.
+      // Enforce conformity after every operation that reconstructs Psi.
       auto CorrectPsiAMR = [&](MultiLevelSolution& sol, const unsigned step, const char* stage) {
         if(!psiAmrCorrection) return;
         amr_correction::Enforce(sol,psiName,levelF,step,stage);
-        AMRAudit(sol,step,stage);
       };
 
       InitLevelSet(mlSol0, psiName, psi);
-      AMRAudit(mlSol0,0,"INITIAL");
       CorrectPsiAMR(mlSol0,0,"INITIAL_AFTER_AMR_CORRECTION");
-      // UpdateColorFunction(mlSol0, psiName, cName);
-
-      
-
-      BoundaryAudit(mlSol0, 0, "INITIAL", true);
 
       // Export solution to VTK (selected levels)
       std::vector<std::string> variablesToBePrinted = {"All"};
@@ -584,9 +522,8 @@ int main(int argc, char **argv) {
       mlsol0->GenerateBdc("All");
       EnforceRK4VelocityBoundary(*mlsol0,vName,levelC,x_min,x_max);
 
-      BoundaryAudit(*mlsol0, 0, "INITIAL_AFTER_BDC");
-
-      LevelSetDiagnostics diagnostics = ComputeLevelSetDiagnostics(*mlsol0, psiName, vName, pName, levelC, simulation, cfg, symmetric, axisymmetric, axisCoordinate, symmetryCoordinates);
+      ProlongVelocityAndPressureToFineLevel(*mlsol0, vName, pName, levelC);
+      LevelSetDiagnostics diagnostics = ComputeLevelSetDiagnostics(*mlsol0, psiName, vName, simulation, cfg, symmetric, axisymmetric, axisCoordinate, symmetryCoordinates);
 
       const unsigned w = 24;
 
@@ -682,9 +619,6 @@ int main(int argc, char **argv) {
         BBoxToIel& bbox = mlmsh0 == &mlMsh0 ? bbox0 : bbox1;
         BBoxToIel& targetBbox = mlmsh1 == &mlMsh0 ? bbox0 : bbox1;
 
-        BoundaryAudit(*mlsol0, t, "NEXT_STEP");
-        AMRAudit(*mlsol0,t,"NEXT_STEP");
-
         std::cout << "==============================================\n";
         std::cout << "  ITERATION " << t << std::endl;
         std::cout << "==============================================\n";
@@ -760,19 +694,36 @@ int main(int argc, char **argv) {
         const unsigned c0Index = mlsol0->GetIndex(cName.c_str());
         const unsigned c2Index = mlSol2.GetIndex(cName.c_str());
 
-        auto originalC = NumericVector::build();
+        // Pressure support is determined on the original finest geometry.
+        // Keep a copy of every C vector modified by the temporary assembly
+        // classification. Psi and the physical phase classification are not
+        // changed permanently.
+        std::vector<std::unique_ptr<NumericVector>> originalC(levelF - levelC + 1u);
+        for(unsigned l = levelC; l <= levelF; ++l) {
+          auto& C = *mlsol0->GetSolutionLevel(l)->_Sol[c0Index];
+          auto& saved = originalC[l - levelC];
+          saved = NumericVector::build();
+          saved->init(C);
+          *saved = C;
+        }
 
-        originalC->init(*Sol0_C[c0Index]);
+        // Reclassify unsupported cut cells using the fine-level GP graph.
+        // Both phase-support graphs are evaluated before changing C.
+        ReclassifyUnsupportedPressureCells(*mlsol0, cName, levelF, levelF);
 
-        *originalC = *Sol0_C[c0Index];
+        // A parent becomes pure only if all its descendants are now pure
+        // in the same phase. Mixed parents still descend during assembly;
+        // reclassified descendants are integrated as single-phase cells.
+        if(levelC < levelF) {
+          RestrictPWDCField(*mlsol0, cName, levelC, levelF);
+        }
 
-        ReclassifyUnsupportedPressureCells(mlSol2, cName, levelC - level0, levelC);
-
+        // Use exactly the same effective classification for pressure DOF
+        // support, GP sparsity, GP assembly and Navier-Stokes assembly.
+        *Sol2[c2Index] = *Sol0_C[c0Index];
         if(level0 < levelC) {
           RestrictPWDCField(mlSol2, cName, 0, levelC - level0);
         }
-
-        *Sol0_C[c0Index] = *Sol2[c2Index];
 
         std::vector<double> xtarget = (simulation == SimulationCase::PI) ?
                                       std::vector<double> {0.075, 0.075, 0.} :
@@ -935,7 +886,14 @@ int main(int argc, char **argv) {
         system2.Solve();
         EnforceRK4VelocityBoundary(mlSol2,vName,levelC-level0,x_min,x_max);
 
-        *Sol0_C[c0Index] = *originalC;
+        // Restore physical C at every level before diagnostics, marker
+        // extraction, reinitialization, transport and mesh adaptation.
+        for(unsigned l = levelC; l <= levelF; ++l) {
+          auto& C = *mlsol0->GetSolutionLevel(l)->_Sol[c0Index];
+          C = *originalC[l - levelC];
+          C.close();
+        }
+        originalC.clear();
 
         for(unsigned l = 0; l < msh2.size(); l++)
           msh2[l]->SetLevel(l + level0);
@@ -990,7 +948,8 @@ int main(int argc, char **argv) {
             uNew->close();
           }
 
-          final_diagnostics = ComputeLevelSetDiagnostics(*mlsol0, psiName, vName, pName, levelC, simulation, cfg, symmetric, axisymmetric, axisCoordinate, symmetryCoordinates);
+          ProlongVelocityAndPressureToFineLevel(*mlsol0, vName, pName, levelC);
+          final_diagnostics = ComputeLevelSetDiagnostics(*mlsol0, psiName, vName, simulation, cfg, symmetric, axisymmetric, axisCoordinate, symmetryCoordinates);
 
           VTKWriter vtkIO(mlsol0);
           vtkIO.Write(levelF, ls_outputdir, "biquadratic", variablesToBePrinted, t / nPrint);
@@ -1038,37 +997,15 @@ int main(int argc, char **argv) {
 
         markers.GetCutElementPoints(*mlsol0, X0, X0Iel, inflow_markers);
 
-        // if (t % nReinit == 0) {
-        //   Reinit reinit(psiName, *mlsol0, m);
-
-        //   reinit.farFieldReinit(X0);
-        //   reinit.interfaceFieldReinit(bbox);
-        //   reinit.updateSolution();
-        // }
-
-        BoundaryAudit(*mlsol0, t, "BEFORE_REINIT");
-        AMRAudit(*mlsol0,t,"BEFORE_REINIT");
-
         if(t % nReinit == 0) {
-          enriched_reinit::ReinitAudit reinitAMRAudit;
-          if(amrAuditSchedule.Enabled(t)) reinitAMRAudit = [&](const char* stage,const char* fieldKind,NumericVector& field) {
-            amrAudit.Check(*mlsol0,psiName,field,levelF,x_min,x_max,t,stage,fieldKind);
-          };
-          enriched_reinit::Reinitialize(*mlsol0,psiName,m,X0,bbox,reinitOptions,axisymmetric != 0,axisCoordinate,x_min,x_max,interpolationAudit || boundaryTransportAudit.Enabled(t),reinitAMRAudit);
-
-          BoundaryAudit(*mlsol0, t, "AFTER_REINIT");
+          enriched_reinit::Reinitialize(*mlsol0,psiName,m,X0,bbox,reinitOptions,axisymmetric != 0,axisCoordinate,x_min,x_max);
           CorrectPsiAMR(*mlsol0,t,"AFTER_REINIT_AMR_CORRECTION");
-          if(psiAmrCorrection) BoundaryAudit(*mlsol0,t,"AFTER_REINIT_AMR_CORRECTION");
-
-
           markers.GetCutElementPoints(*mlsol0, X0, X0Iel, inflow_markers);
         }
 
         // if (t == 1)
         //   WritePointsVTK("./output/points.0.vtk", X0);
 
-        // Source field used by the actual backward characteristic projection.
-        AMRAudit(*mlsol0,t,"BEFORE_TRANSPORT",&bbox);
         RungeKutta4(X0, *mlsol0, bbox, x_min, x_max, vName, levelC, dt); // move the interface points forward in time using the velocity mls0(lC)
 
         // if (t % 1 == 0)
@@ -1103,34 +1040,17 @@ int main(int argc, char **argv) {
         mlsol1->GenerateBdc("All");
 
         ProjectSolution(*mlsol0, *mlsol1, bbox, x_min, x_max, {psiName}, levelF, levelF, vName, levelC, zero_bd, -dt, time, period);
-        AMRAudit(*mlsol1,t,"AFTER_TRANSPORT");
-        BoundaryAudit(*mlsol1, t, "AFTER_TRANSPORT");
-        boundary_transport::AuditAfterProjection(*mlsol0,*mlsol1,bbox,psiName,levelF,vName,levelC,x_min,x_max,-dt,t,boundaryTransportAudit.Enabled(t));
-        // Keep D_ACTUAL_TRANSPORT_RAW genuinely raw; enforce before C update
-        // or any subsequent interface reconstruction/consumption.
         CorrectPsiAMR(*mlsol1,t,"AFTER_TRANSPORT_AMR_CORRECTION");
-        if(psiAmrCorrection) BoundaryAudit(*mlsol1,t,"AFTER_TRANSPORT_AMR_CORRECTION");
         ProjectSolution(*mlsol0, *mlsol1, bbox, x_min, x_max, vName, levelC, levelC);
         ProjectSolution(*mlsol0, *mlsol1, bbox, x_min, x_max, pName, levelC, levelC);
-        BoundaryAudit(
-    *mlsol1, t, "AFTER_FIELD_PROJECTION");
 
         for(unsigned d = 0; d < dim; ++d) {
           mlsol1->GenerateBdc(vName[d].c_str());
         }
         EnforceRK4VelocityBoundary(*mlsol1,vName,levelC,x_min,x_max);
-        BoundaryAudit(*mlsol1, t, "AFTER_BDC");
 
         UpdateColorFunction(*mlsol1, psiName, cName);
         if(levelC < levelF) RestrictPWDCField(*mlsol1, cName, levelC, levelF);
-        AMRAudit(*mlsol1,t,"AFTER_COLOR_UPDATE");
-        BoundaryAudit(
-    *mlsol1, t, "AFTER_COLOR_UPDATE");
-
-        // UpdateColorFunction(*mlsol1, psiName, cName);
-        // const double hF = GetMaxElementH(mlmsh1->GetLevel(levelF), levelF);
-        // RemoveUnsupportedInterfaces(*mlsol1,psiName,cName,levelC,levelF,hC,hF > 0. ? hF : hC);
-        CheckCutCellRefinementBand(*mlsol1, cName, levelF);
 
         for(unsigned i = 0; i < cfw.size(); i++) cfw[i]->ClearMap();
         if(cutFemIntegration == CutFemIntegration::Quadratic) {
@@ -1139,7 +1059,8 @@ int main(int argc, char **argv) {
           }
         }
 
-        LevelSetDiagnostics diagnostics = ComputeLevelSetDiagnostics(*mlsol1, psiName, vName, pName, levelC, simulation, cfg, symmetric, axisymmetric, axisCoordinate, symmetryCoordinates);
+        ProlongVelocityAndPressureToFineLevel(*mlsol1, vName, pName, levelC);
+        LevelSetDiagnostics diagnostics = ComputeLevelSetDiagnostics(*mlsol1, psiName, vName, simulation, cfg, symmetric, axisymmetric, axisCoordinate, symmetryCoordinates);
         PrintLevelSetDiagnostics(diagnostics, iproc, time, diagnosticsFile);
 
         if(simulation == SimulationCase::BB) {

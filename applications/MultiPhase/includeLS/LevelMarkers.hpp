@@ -188,12 +188,7 @@ class LevelMarkers {
       }
     }
 
-    unsigned long long GetDuplicateCount() const { return _duplicateCount; }
-    const std::vector<double>& GetDuplicateDifference() const { return _duplicateDifference; }
-
     void RebuildFieldFromLocal(const std::vector<std::vector<double>> &field_s, const unsigned nFields, const bool backward) {
-      _duplicateCount = 0;
-      _duplicateDifference.assign(nFields,0.);
       if (nFields == 0) {
         _field.clear();
         return;
@@ -218,15 +213,7 @@ class LevelMarkers {
           const unsigned index = map[p][i];
           if(index == uint_max) continue;
           assert(index < _fieldLocalSize);
-          if(assigned[index]) {
-            ++_duplicateCount;
-            for(unsigned j = 0; j < nFields; ++j) {
-              const double a = locField[j][index], b = field_s[p][i*nFields+j];
-              const double error = std::isfinite(a) && std::isfinite(b) ? std::abs(a-b) : std::numeric_limits<double>::infinity();
-              _duplicateDifference[j] = std::max(_duplicateDifference[j],error);
-            }
-            continue;
-          }
+          if(assigned[index]) continue; // Preserve the original first-return selection.
           for(unsigned j = 0; j < nFields; ++j) locField[j][index] = field_s[p][i*nFields+j];
           assigned[index] = true;
         }
@@ -244,8 +231,6 @@ class LevelMarkers {
     std::vector<std::vector<unsigned>> _map_r;
 
     std::vector<bool> _isInsideDomain;
-    unsigned long long _duplicateCount = 0;
-    std::vector<double> _duplicateDifference;
 
     unsigned _level = 0;
     static constexpr unsigned uint_max = std::numeric_limits<unsigned>::max();

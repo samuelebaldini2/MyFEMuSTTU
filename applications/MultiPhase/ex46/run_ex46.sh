@@ -36,24 +36,6 @@ LEVEL_OFFSET=2
 # ------------------------------------------------------------
 
 REINIT_METHOD="enriched-nodal"
-INTERPOLATION_AUDIT="${INTERPOLATION_AUDIT:-false}"
-BOUNDARY_AUDIT="${BOUNDARY_AUDIT:-false}"
-for audit_value in "${INTERPOLATION_AUDIT}" "${BOUNDARY_AUDIT}"; do
-  if [[ "${audit_value}" != "true" && "${audit_value}" != "false" ]]; then
-    echo "ERROR: INTERPOLATION_AUDIT and BOUNDARY_AUDIT must be true or false."
-    exit 1
-  fi
-done
-INTERPOLATION_OPTIONS=()
-if [[ "${INTERPOLATION_AUDIT}" == "true" ]]; then
-  INTERPOLATION_OPTIONS+=(--interpolation-audit)
-fi
-BOUNDARY_TRANSPORT_AUDIT_STEPS="${BOUNDARY_TRANSPORT_AUDIT_STEPS:-off}"
-BOUNDARY_TRANSPORT_OPTIONS=(--boundary-transport-audit-steps "${BOUNDARY_TRANSPORT_AUDIT_STEPS}")
-if [[ "${BOUNDARY_AUDIT}" == "true" ]]; then
-  BOUNDARY_TRANSPORT_OPTIONS+=(--boundary-audit)
-fi
-AMR_AUDIT_STEPS="${AMR_AUDIT_STEPS:-off}"
 
 # ------------------------------------------------------------
 # Time discretization
@@ -340,10 +322,6 @@ for uniform_levels in "${UNIFORM_LEVELS[@]}"; do
       echo "Velocity MG        : ${MULTIGRID_TYPE}"
       echo "Options file       : ${OPTIONS_FILE}"
       echo "Reinit method      : ${REINIT_METHOD}"
-      echo "Interpolation audit: ${INTERPOLATION_AUDIT}"
-      echo "Boundary snapshots    : ${BOUNDARY_AUDIT}"
-      echo "Boundary audit steps  : ${BOUNDARY_TRANSPORT_AUDIT_STEPS}"
-      echo "AMR audit steps       : ${AMR_AUDIT_STEPS}"
       echo "Psi AMR correction    : ${PSI_AMR_CORRECTION:-on}"
       echo "============================================================"
       echo
@@ -367,9 +345,6 @@ for uniform_levels in "${UNIFORM_LEVELS[@]}"; do
         --nprint "${NPRINT}" \
         --nreinit "${NREINIT}" \
         --reinit-method "${REINIT_METHOD}" \
-        "${INTERPOLATION_OPTIONS[@]}" \
-        "${BOUNDARY_TRANSPORT_OPTIONS[@]}" \
-        --amr-audit-steps "${AMR_AUDIT_STEPS}" \
         --psi-amr-correction "${PSI_AMR_CORRECTION:-on}" \
         --cut-detection boundary
 

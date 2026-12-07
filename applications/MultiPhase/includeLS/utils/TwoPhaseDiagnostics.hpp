@@ -61,7 +61,9 @@ struct LevelSetDiagnostics {
   double interfaceAreaStar = 0.;
 };
 
-LevelSetDiagnostics ComputeLevelSetDiagnostics(MultiLevelSolution& mlSol, const std::string& psiName, const std::vector<std::string>& velocityName, const std::vector<std::string>& pressureName, const unsigned velocityLevel, const SimulationCase simulation, const SimulationConfig& cfg, const bool symmetric, const bool axisymmetric, const double axisCoordinate, const std::vector<double>& symmetryCoordinates) {
+// Read the current finest-level fields. The caller explicitly prolongs velocity
+// and pressure before invoking this routine or writing the finest-level output.
+LevelSetDiagnostics ComputeLevelSetDiagnostics(MultiLevelSolution& mlSol, const std::string& psiName, const std::vector<std::string>& velocityName, const SimulationCase simulation, const SimulationConfig& cfg, const bool symmetric, const bool axisymmetric, const double axisCoordinate, const std::vector<double>& symmetryCoordinates) {
   MultiLevelMesh& mlMsh = *mlSol.GetMultilevelMesh();
   const unsigned level = mlMsh.GetNumberOfLevels() - 1u;
   Mesh* msh = mlMsh.GetLevel(level);
@@ -100,8 +102,6 @@ LevelSetDiagnostics ComputeLevelSetDiagnostics(MultiLevelSolution& mlSol, const 
 
   std::vector<unsigned> velocityIndex;
   unsigned velocityType = 0;
-  std::vector<unsigned> pressureIndex;
-  unsigned pressureType = 0;
 
   if(velocityName.size() != dim) {
     throw std::runtime_error("ComputeLevelSetDiagnostics: velocityName must contain dim components");
@@ -121,40 +121,8 @@ LevelSetDiagnostics ComputeLevelSetDiagnostics(MultiLevelSolution& mlSol, const 
     }
   }
 
-  if(pressureName.size() != 2) {
-    throw std::runtime_error("ComputeLevelSetDiagnostics: pressureName must contain P1 and P2");
-  }
-
-  pressureIndex.resize(2);
-
-  for(unsigned p = 0; p < 2; ++p) {
-    pressureIndex[p] = mlSol.GetIndex(pressureName[p].c_str());
-  }
-
-  pressureType = mlSol.GetSolutionType(pressureIndex[0]);
-
-  if(mlSol.GetSolutionType(pressureIndex[1]) != pressureType) {
-    throw std::runtime_error("ComputeLevelSetDiagnostics: pressure fields must have the same solution type");
-  }
-
-  if(velocityLevel > level) {
-    throw std::runtime_error("ComputeLevelSetDiagnostics: velocityLevel cannot be finer than diagnostics level");
-  }
-
-  for(unsigned l = velocityLevel; l < level; ++l) {
-    Solution* sol_l = mlSol.GetSolutionLevel(l);
-    Solution* sol_lp1 = mlSol.GetSolutionLevel(l + 1u);
-    Mesh* msh_lp1 = mlMsh.GetLevel(l + 1u);
-    SparseMatrix* Pv = msh_lp1->GetCoarseToFineProjection(velocityType);
-    SparseMatrix* Pp = msh_lp1->GetCoarseToFineProjection(pressureType);
-
-    for(unsigned d = 0; d < dim; ++d) {
-      sol_lp1->_Sol[velocityIndex[d]]->matrix_mult(*(sol_l->_Sol[velocityIndex[d]]), *Pv);
-    }
-
-    for(unsigned p = 0; p < 2; ++p) {
-      sol_lp1->_Sol[pressureIndex[p]]->matrix_mult(*(sol_l->_Sol[pressureIndex[p]]), *Pp);
-    }
+  if(symmetric && computeRisingBubbleMetrics && symmetryCoordinates.size() < dim-1u) {
+    throw std::runtime_error("ComputeLevelSetDiagnostics: missing symmetry coordinates");
   }
 
   const unsigned verticalDir = (dim == 2) ? 1u : 2u;

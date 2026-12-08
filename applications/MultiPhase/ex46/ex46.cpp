@@ -53,8 +53,13 @@ using namespace femus;
 bool printdb = false;
 
 #include "../includeLS/Utils.hpp"
+#include "../includeLS/UnsupportedPressureStabilization.hpp"
 #include "../includeLS/EnrichedReinit.hpp"
 #include "../includeLS/utils/TwoPhaseAMRCorrection.hpp"
+
+enum class UnsupportedPressureTreatment { MeanFree, Reclassify, Off };
+UnsupportedPressureTreatment unsupportedPressureTreatment = UnsupportedPressureTreatment::MeanFree;
+double unsupportedPressureGamma = 0.01;
 
 std::vector<std::vector<std::vector < std::vector < std::pair < unsigned, double> > > > > PMatrix(6); //projection matrix between elements;
 
@@ -156,6 +161,28 @@ int main(int argc, char **argv) {
     for(int i = 1; i < argc; ++i) {
       if(enriched_reinit::ParseReinitOption(argc, argv, i, reinitOptions)) continue;
       const std::string option = argv[i];
+      if(option == "--unsupported-pressure-treatment") {
+        if(i+1 >= argc) throw std::invalid_argument("Missing --unsupported-pressure-treatment value.");
+        const std::string value = argv[++i];
+        if(value == "mean-free") unsupportedPressureTreatment = UnsupportedPressureTreatment::MeanFree;
+        else if(value == "reclassify") unsupportedPressureTreatment = UnsupportedPressureTreatment::Reclassify;
+        else if(value == "off") unsupportedPressureTreatment = UnsupportedPressureTreatment::Off;
+        else throw std::invalid_argument("--unsupported-pressure-treatment must be mean-free, reclassify or off.");
+        continue;
+      }
+      if(option == "--unsupported-pressure-gamma") {
+        if(i+1 >= argc) throw std::invalid_argument("Missing --unsupported-pressure-gamma value.");
+        const std::string value = argv[++i];
+        std::size_t consumed = 0;
+        unsupportedPressureGamma = std::stod(value, &consumed);
+        if(consumed != value.size() || !std::isfinite(unsupportedPressureGamma) || unsupportedPressureGamma <= 0.)
+          throw std::invalid_argument("--unsupported-pressure-gamma must be finite and strictly positive; use treatment off to disable.");
+        continue;
+      }
+      if(option == "--help" || option == "-h") std::cout
+        << "  --unsupported-pressure-treatment mean-free|reclassify|off (default mean-free)\n"
+        << "  --unsupported-pressure-gamma G (default 0.01, positive)\n"
+        << "  mean-free/off retain finest cut geometry; --level-offset-psi only affects legacy reclassify mode.\n";
       if(option == "--psi-amr-correction") {
         if(i+1 >= argc) throw std::invalid_argument("Missing --psi-amr-correction value.");
         const std::string value = argv[++i];
@@ -207,6 +234,17 @@ int main(int argc, char **argv) {
   const std::vector<unsigned>& nStepsList = args.nSteps;
   const unsigned levelOffset = args.levelOffset;
   const unsigned levelOffsetPsi = args.levelOffsetPsi;
+  const bool legacyPressureReclassification =
+      unsupportedPressureTreatment == UnsupportedPressureTreatment::Reclassify;
+  if(iproc == 0) {
+    std::cout << "Unsupported pressure treatment: "
+              << (legacyPressureReclassification ? "legacy fine-cell reclassification" :
+                  unsupportedPressureTreatment == UnsupportedPressureTreatment::MeanFree ?
+                  "mean-free coarse-cell stabilization" : "off (ordinary ghost penalty retained)")
+              << ", gamma = " << unsupportedPressureGamma << std::endl;
+    if(!legacyPressureReclassification && levelOffsetPsi > 0)
+      std::cout << "Navier-Stokes retains the original finest Psi; auxiliary Psi projection is disabled in this mode." << std::endl;
+  }
 
   //simulation setting
   static const SimulationCase simulation = args.simulation;
@@ -369,9 +407,19 @@ int main(int argc, char **argv) {
 
     const double scalingFactor = 1.e2;
 
+    if(numberOfSelectiveLevels > std::numeric_limits<unsigned>::max() - numberOfUniformLevels) {
+      if(iproc == 0) std::cerr << "Mesh level count overflows unsigned integer range." << std::endl;
+      return 1;
+    }
     unsigned levelN = numberOfUniformLevels + numberOfSelectiveLevels;
+    if(levelN == 0 || levelOffset >= levelN ||
+       (legacyPressureReclassification && levelOffsetPsi > levelOffset)) {
+      if(iproc == 0) std::cerr
+        << "Require at least one mesh level and level-offset < total levels; legacy reclassify also requires level-offset-psi <= level-offset." << std::endl;
+      return 1;
+    }
     const unsigned levelF = levelN - 1u; //fine level associated for mlmsh0 and mlmsh1
-    const unsigned levelPsi = levelF - levelOffsetPsi;
+    const unsigned levelPsi = legacyPressureReclassification ? levelF - levelOffsetPsi : levelF;
     const unsigned levelC = levelF - levelOffset; //coarse level associated to mlmsh2, but existing also mlmsh0 and mlmsh1
     const unsigned level0 = 0;
 
@@ -694,31 +742,28 @@ int main(int argc, char **argv) {
         const unsigned c0Index = mlsol0->GetIndex(cName.c_str());
         const unsigned c2Index = mlSol2.GetIndex(cName.c_str());
 
-        // Pressure support is determined on the original finest geometry.
-        // Keep a copy of every C vector modified by the temporary assembly
-        // classification. Psi and the physical phase classification are not
-        // changed permanently.
-        std::vector<std::unique_ptr<NumericVector>> originalC(levelF - levelC + 1u);
-        for(unsigned l = levelC; l <= levelF; ++l) {
-          auto& C = *mlsol0->GetSolutionLevel(l)->_Sol[c0Index];
-          auto& saved = originalC[l - levelC];
-          saved = NumericVector::build();
-          saved->init(C);
-          *saved = C;
+        // Default: retain physical C and all fine cut integrals. Only the
+        // explicitly requested legacy comparison may suppress a phase.
+        std::vector<std::unique_ptr<NumericVector>> originalC;
+        if(legacyPressureReclassification) {
+          originalC.resize(levelF - levelC + 1u);
+          for(unsigned l = levelC; l <= levelF; ++l) {
+            auto& C = *mlsol0->GetSolutionLevel(l)->_Sol[c0Index];
+            auto& saved = originalC[l - levelC];
+            saved = NumericVector::build();
+            saved->init(C);
+            *saved = C;
+          }
+          ReclassifyUnsupportedPressureCells(*mlsol0, cName, levelF, levelF);
         }
 
-        // Reclassify unsupported cut cells using the fine-level GP graph.
-        // Both phase-support graphs are evaluated before changing C.
-        ReclassifyUnsupportedPressureCells(*mlsol0, cName, levelF, levelF);
-
-        // A parent becomes pure only if all its descendants are now pure
-        // in the same phase. Mixed parents still descend during assembly;
-        // reclassified descendants are integrated as single-phase cells.
+        // Restrict the same geometry used by physical integration. Mean-free
+        // stabilization determines support on the coarse GP graph at assembly.
         if(levelC < levelF) {
           RestrictPWDCField(*mlsol0, cName, levelC, levelF);
         }
 
-        // Use exactly the same effective classification for pressure DOF
+        // Use exactly the same classification for pressure DOF
         // support, GP sparsity, GP assembly and Navier-Stokes assembly.
         *Sol2[c2Index] = *Sol0_C[c0Index];
         if(level0 < levelC) {
@@ -781,7 +826,11 @@ int main(int argc, char **argv) {
 
         bool linearScheme = true;
 
-        mlProb2.SetMultiphaseParams(mlsol0, levelPsi, levelC, level0, hC, properties, td, linearScheme, axisymmetric, axisCoordinate);
+        // Physical C was built from the original finest Psi. Use that same
+        // geometry in mean-free/off mode, including when levelOffsetPsi > 0.
+        // The previous projected-geometry path is retained only for comparison.
+        const unsigned flowGeometryLevel = legacyPressureReclassification ? levelPsi : levelF;
+        mlProb2.SetMultiphaseParams(mlsol0, flowGeometryLevel, levelC, level0, hC, properties, td, linearScheme, axisymmetric, axisCoordinate);
         mlProb3.SetMultiphaseParams(mlsol0, levelF, levelPsi, level0, hC, properties, td, linearScheme, axisymmetric, axisCoordinate);
 
         for(unsigned l = 0; l < msh2.size(); l++)
@@ -835,7 +884,7 @@ int main(int argc, char **argv) {
         system3.SetMgType(V_CYCLE);
 
         // initilaize and solve the system
-        if (levelPsi < levelF) {
+        if (legacyPressureReclassification && levelPsi < levelF) {
           system3.init();
 
           system3.SetOuterSolver(GMRES);
@@ -886,12 +935,13 @@ int main(int argc, char **argv) {
         system2.Solve();
         EnforceRK4VelocityBoundary(mlSol2,vName,levelC-level0,x_min,x_max);
 
-        // Restore physical C at every level before diagnostics, marker
-        // extraction, reinitialization, transport and mesh adaptation.
-        for(unsigned l = levelC; l <= levelF; ++l) {
-          auto& C = *mlsol0->GetSolutionLevel(l)->_Sol[c0Index];
-          C = *originalC[l - levelC];
-          C.close();
+        // Only the legacy path changed C. Mean-free/off require no restoration.
+        if(legacyPressureReclassification) {
+          for(unsigned l = levelC; l <= levelF; ++l) {
+            auto& C = *mlsol0->GetSolutionLevel(l)->_Sol[c0Index];
+            C = *originalC[l - levelC];
+            C.close();
+          }
         }
         originalC.clear();
 
@@ -1178,6 +1228,11 @@ void AssembleMultiphase(MultiLevelProblem& ml_prob2) {
   }
   else {
     throw std::runtime_error("Pressure type must be 3 or 0");
+  }
+
+  if(unsupportedPressureTreatment == UnsupportedPressureTreatment::MeanFree) {
+    unsupported_pressure::AssembleMeanFreePressure(ml_prob2, true, unsupportedPressureGamma);
+    unsupported_pressure::AssembleMeanFreePressure(ml_prob2, false, unsupportedPressureGamma);
   }
 
   AssembleStabilizationTerms(ml_prob2);

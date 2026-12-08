@@ -31,6 +31,11 @@ ADAPTIVE_LEVELS=(4)
 LEVEL_OFFSET_PSI=0
 LEVEL_OFFSET=2
 
+# Preserve physical cut geometry and stabilize unsupported coarse pressure
+# variations. Use reclassify only for the previous fine-cell deletion baseline.
+UNSUPPORTED_PRESSURE_TREATMENT="${UNSUPPORTED_PRESSURE_TREATMENT:-mean-free}" # mean-free | reclassify | off
+UNSUPPORTED_PRESSURE_GAMMA="${UNSUPPORTED_PRESSURE_GAMMA:-0.01}"
+
 # ------------------------------------------------------------
 # Level-set reinitialization
 # ------------------------------------------------------------
@@ -77,6 +82,11 @@ OPTIONS_LEFT=true
 # ============================================================
 # Basic checks
 # ============================================================
+
+case "${UNSUPPORTED_PRESSURE_TREATMENT}" in
+  mean-free|reclassify|off) ;;
+  *) echo "ERROR: UNSUPPORTED_PRESSURE_TREATMENT must be mean-free, reclassify or off."; exit 1 ;;
+esac
 
 if [[ "${SURFACE_WEIGHTS}" != "1" && "${SURFACE_WEIGHTS}" != "3" ]]; then
   echo "ERROR: SURFACE_WEIGHTS must be 1 or 3."
@@ -323,6 +333,8 @@ for uniform_levels in "${UNIFORM_LEVELS[@]}"; do
       echo "Velocity MG        : ${MULTIGRID_TYPE}"
       echo "Options file       : ${OPTIONS_FILE}"
       echo "Reinit method      : ${REINIT_METHOD}"
+      echo "Pressure treatment : ${UNSUPPORTED_PRESSURE_TREATMENT}"
+      echo "Mean-free gamma    : ${UNSUPPORTED_PRESSURE_GAMMA}"
       echo "Psi AMR correction    : ${PSI_AMR_CORRECTION:-on}"
       echo "============================================================"
       echo
@@ -335,6 +347,8 @@ for uniform_levels in "${UNIFORM_LEVELS[@]}"; do
         --adaptive-levels "${adaptive_levels}" \
         --level-offset "${LEVEL_OFFSET}" \
         --level-offset-psi "${LEVEL_OFFSET_PSI}" \
+        --unsupported-pressure-treatment "${UNSUPPORTED_PRESSURE_TREATMENT}" \
+        --unsupported-pressure-gamma "${UNSUPPORTED_PRESSURE_GAMMA}" \
         --cutfem-integration "${CUTFEM_INTEGRATION}" \
         --surface-moment-order "${SURFACE_MOMENT_ORDER}" \
         --surface-weights "${SURFACE_WEIGHTS}" \

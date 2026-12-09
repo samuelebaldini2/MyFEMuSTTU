@@ -1506,16 +1506,21 @@ int main(int argc, char **argv) {
 
         for(unsigned i = 0; i < cfw.size(); i++) cfw[i]->clear();
 
-      }
-
-    }
-
         const bool stopHere=restartOptions.stopSet && t==restartOptions.stopAfter;
         SaveCheckpoint(*mlsol0,t,diagnostics,stopHere);
         if(stopHere) {
           if(iproc==0)std::cout<<"Stopped after completed step "<<t<<"; startup and terminal half-steps were not repeated."<<std::endl;
           break;
         }
+      }
+
+    }
+
+  }
+  } catch(const std::exception& error) {
+    if(iproc==0)std::cerr<<"ex46 restart/run error: "<<error.what()<<std::endl;
+    MPI_Abort(MPI_COMM_WORLD,1);
+    return 1;
   }
 
   // if (nprocs == 1)
@@ -1583,11 +1588,6 @@ void AssembleMultiphase(MultiLevelProblem& ml_prob2) {
 
   if (solPType != mlSol->GetSolutionType(solP2Index)) {
     throw std::runtime_error("Pressure type mismatch");
-  }
-  } catch(const std::exception& error) {
-    if(iproc==0)std::cerr<<"ex46 restart/run error: "<<error.what()<<std::endl;
-    MPI_Abort(MPI_COMM_WORLD,1);
-    return 1;
   }
 
   AssembleGhostPenaltyVelocity(ml_prob2);

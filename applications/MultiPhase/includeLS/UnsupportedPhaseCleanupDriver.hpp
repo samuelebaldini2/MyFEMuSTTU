@@ -132,7 +132,8 @@ inline FinalizationReport FinalizeFEMGeometry(femus::MultiLevelSolution& sol,
   if(!result.support.decision.removals.empty()) before=detail::copyField(field);
   try {
     while(!result.support.decision.removals.empty()) {
-      // Edit one material at a time; then recompute BOTH support graphs.
+      // The adapter selects one failed component at a time. Recompute the
+      // complete certificate after its removal before selecting another.
       const unsigned phase=result.support.decision.removals.front().phase;
       driver_detail::CheckAllowances(result.support,options,driver,next,phase);
       std::vector<unsigned char> removal=result.support.localRemovalPhase;
@@ -146,7 +147,8 @@ inline FinalizationReport FinalizeFEMGeometry(femus::MultiLevelSolution& sol,
           std::cout<<"PHASE CLEANUP candidate: phase="<<phase+1u
               <<", component="<<selected.component<<", cells="<<selected.cells.size()
               <<", volume="<<std::setprecision(17)<<selected.volume
-              <<", reasons="<<RejectionReasons(selected.reasons)<<std::endl;
+              <<", reasons="<<RejectionReasons(selected.reasons)
+              <<", required_support="<<options.minimumSupport<<std::endl;
       }
       const auto previousVolume=result.support.globalPhaseVolume;
       const std::size_t previousActive=driver_detail::ActivePhaseCells(result.support.analysis);
@@ -178,6 +180,12 @@ inline FinalizationReport FinalizeFEMGeometry(femus::MultiLevelSolution& sol,
       event.usedLinearFallback=edit.usedLinearFallback;
       result.events.push_back(event);
     }
+    // No failed candidate may disappear from the decision without a passing
+    // final certificate. The geometry changes after each edit, so only this
+    // final, recomputed result is used to authorize the next flow assembly.
+    if(!result.support.certificate.blocks.empty() &&
+       !(result.support.certificate.lowerBound>=options.minimumSupport))
+      throw std::runtime_error("Cleanup ended without certifying the remaining mean-free pressure subspace");
     // Check actual cumulative deletion too, after the globally measured updates.
     driver_detail::CheckAllowances(result.support,options,driver,next);
   } catch(...) {
@@ -190,23 +198,20 @@ inline FinalizationReport FinalizeFEMGeometry(femus::MultiLevelSolution& sol,
   state=next;
   if(sol.GetMultilevelMesh()->GetLevel(parameters.levelF)->processor_id()==0) {
     std::size_t retainedWithoutPureRoot=0;
-    double weakestRoot=1.,weakestMean=std::numeric_limits<double>::infinity();
-    std::size_t farthest=0;
     for(std::size_t index:result.support.decision.retainedComponents) {
       const PhaseComponent& component=result.support.analysis.components[index];
       if(component.hasPureRoot) continue;
       ++retainedWithoutPureRoot;
-      weakestRoot=std::min(weakestRoot,component.bestTheta);
-      farthest=std::max(farthest,component.maximumGPDistance);
-      for(std::size_t group:component.meanGroups)
-        if(!result.support.analysis.meanGroups[group].hasPureBulk)
-          weakestMean=std::min(weakestMean,result.support.means.lowerBound[group]);
     }
     std::cout<<"PHASE CLEANUP accepted: stage="<<stage
-        <<", old_unrooted_retained="<<retainedWithoutPureRoot
-        <<", weakest_root="<<(retainedWithoutPureRoot?weakestRoot:0.)
-        <<", max_gp_distance="<<farthest
-        <<", weakest_critical_mean="<<(std::isfinite(weakestMean)?weakestMean:0.)
+        <<", old_unrooted_retained="<<retainedWithoutPureRoot;
+    if(result.support.certificate.blocks.empty()) std::cout<<", pressure_certificate=not_needed";
+    else std::cout<<", reference_support_bound="<<result.support.certificate.lowerBound
+        <<", required_support="<<options.minimumSupport
+        <<", fluctuation_bound="<<result.support.certificate.globalAlpha
+        <<", joint_mean_bound="<<result.support.certificate.globalBeta
+        <<", coupling_upper_squared="<<result.support.certificate.couplingUpperSquared;
+    std::cout
         <<", cumulative_removed_1="<<state.removedVolume[0]
         <<", cumulative_removed_2="<<state.removedVolume[1]<<std::endl;
   }

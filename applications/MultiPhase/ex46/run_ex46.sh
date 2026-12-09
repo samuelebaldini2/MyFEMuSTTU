@@ -31,13 +31,11 @@ ADAPTIVE_LEVELS=(4)
 LEVEL_OFFSET_PSI=0
 LEVEL_OFFSET=2
 
-# Quantitative coarse support + permanent, constrained fine-Psi cleanup.
+# Combined mean-free pressure certificate + permanent fine-Psi cleanup.
 # Retained all-cut components keep the first patch's mean-free stabilization.
 UNSUPPORTED_PRESSURE_TREATMENT="${UNSUPPORTED_PRESSURE_TREATMENT:-cleanup}" # cleanup | mean-free | reclassify | off
 UNSUPPORTED_PRESSURE_GAMMA="${UNSUPPORTED_PRESSURE_GAMMA:-0.01}"
-PHASE_CLEANUP_ROOT_THETA="${PHASE_CLEANUP_ROOT_THETA:-1e-3}"
-PHASE_CLEANUP_MAX_GP_DISTANCE="${PHASE_CLEANUP_MAX_GP_DISTANCE:-4}"
-PHASE_CLEANUP_MEAN_MIN="${PHASE_CLEANUP_MEAN_MIN:-1e-8}"
+PHASE_CLEANUP_SUPPORT_MIN="${PHASE_CLEANUP_SUPPORT_MIN:-1e-8}"
 PHASE_CLEANUP_MAX_VOLUME="${PHASE_CLEANUP_MAX_VOLUME:-0}"
 PHASE_CLEANUP_MAX_CELL_FRACTION="${PHASE_CLEANUP_MAX_CELL_FRACTION:-0.25}"
 PHASE_CLEANUP_MAX_TOTAL_FRACTION="${PHASE_CLEANUP_MAX_TOTAL_FRACTION:-0}"
@@ -342,9 +340,7 @@ for uniform_levels in "${UNIFORM_LEVELS[@]}"; do
       echo "Reinit method      : ${REINIT_METHOD}"
       echo "Pressure treatment : ${UNSUPPORTED_PRESSURE_TREATMENT}"
       echo "Mean-free gamma    : ${UNSUPPORTED_PRESSURE_GAMMA}"
-      echo "Cleanup root theta : ${PHASE_CLEANUP_ROOT_THETA}"
-      echo "Cleanup GP distance: ${PHASE_CLEANUP_MAX_GP_DISTANCE}"
-      echo "Cleanup mean bound : ${PHASE_CLEANUP_MEAN_MIN}"
+      echo "Cleanup support min: ${PHASE_CLEANUP_SUPPORT_MIN} (combined certificate)"
       echo "Psi AMR correction    : ${PSI_AMR_CORRECTION:-on}"
       echo "============================================================"
       echo
@@ -359,9 +355,7 @@ for uniform_levels in "${UNIFORM_LEVELS[@]}"; do
         --level-offset-psi "${LEVEL_OFFSET_PSI}" \
         --unsupported-pressure-treatment "${UNSUPPORTED_PRESSURE_TREATMENT}" \
         --unsupported-pressure-gamma "${UNSUPPORTED_PRESSURE_GAMMA}" \
-        --phase-cleanup-root-theta "${PHASE_CLEANUP_ROOT_THETA}" \
-        --phase-cleanup-max-gp-distance "${PHASE_CLEANUP_MAX_GP_DISTANCE}" \
-        --phase-cleanup-mean-min "${PHASE_CLEANUP_MEAN_MIN}" \
+        --phase-cleanup-support-min "${PHASE_CLEANUP_SUPPORT_MIN}" \
         --phase-cleanup-max-volume "${PHASE_CLEANUP_MAX_VOLUME}" \
         --phase-cleanup-max-cell-fraction "${PHASE_CLEANUP_MAX_CELL_FRACTION}" \
         --phase-cleanup-max-total-fraction "${PHASE_CLEANUP_MAX_TOTAL_FRACTION}" \

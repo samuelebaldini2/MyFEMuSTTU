@@ -78,23 +78,16 @@ bool ParsePhaseCleanupOption(int argc, char** argv, int& i) {
   if(key.compare(0,16,"--phase-cleanup-") != 0) return false;
   if(key == "--phase-cleanup-reinit")
     throw std::invalid_argument("--phase-cleanup-reinit has been removed: cleanup never reinitializes Psi. Remove this option; normal scheduled reinitialization is unchanged.");
+  if(key == "--phase-cleanup-root-theta" || key == "--phase-cleanup-max-gp-distance" ||
+     key == "--phase-cleanup-mean-min")
+    throw std::invalid_argument(key + " has been replaced by --phase-cleanup-support-min: cleanup now checks combined mean-free pressure support.");
   if(i+1 >= argc) throw std::invalid_argument("Missing value for " + key);
   const std::string value = argv[++i];
-  if(key == "--phase-cleanup-max-gp-distance") {
-    if(value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
-      throw std::invalid_argument("--phase-cleanup-max-gp-distance requires an unsigned integer");
-    const unsigned long parsed = std::stoul(value);
-    if(parsed > std::numeric_limits<unsigned>::max())
-      throw std::invalid_argument("--phase-cleanup-max-gp-distance is out of range");
-    phaseCleanupOptions.support.maxGPDistance = static_cast<unsigned>(parsed);
-    return true;
-  }
   std::size_t consumed = 0;
   const double parsed = std::stod(value,&consumed);
   if(consumed != value.size() || !std::isfinite(parsed))
     throw std::invalid_argument("Expected a finite number for " + key);
-  if(key == "--phase-cleanup-root-theta") phaseCleanupOptions.support.thetaRoot = parsed;
-  else if(key == "--phase-cleanup-mean-min") phaseCleanupOptions.support.meanMin = parsed;
+  if(key == "--phase-cleanup-support-min") phaseCleanupOptions.support.minimumSupport = parsed;
   else if(key == "--phase-cleanup-max-volume") phaseCleanupOptions.support.maxComponentVolume = parsed;
   else if(key == "--phase-cleanup-max-cell-fraction") phaseCleanupOptions.maxCellVolumeFraction = parsed;
   else if(key == "--phase-cleanup-max-total-fraction") phaseCleanupOptions.maxTotalFraction = parsed;
@@ -282,9 +275,7 @@ int main(int argc, char **argv) {
         << "  --unsupported-pressure-treatment cleanup|mean-free|reclassify|off (default cleanup)\n"
         << "  --unsupported-pressure-gamma G (default 0.01, positive)\n"
         << "  cleanup edits finest Psi; mean-free/off retain it. --level-offset-psi only affects legacy reclassify.\n"
-        << "  --phase-cleanup-root-theta T (default 1e-3, 0<T<=1; 1 keeps only old pure-root support)\n"
-        << "  --phase-cleanup-max-gp-distance N (default 4, a support distance, not a DOF limit)\n"
-        << "  --phase-cleanup-mean-min B (default 1e-8, squared normalized coupling lower bound)\n"
+        << "  --phase-cleanup-support-min B (default 1e-8, combined mean-free/mean-coupling lower bound)\n"
         << "  --phase-cleanup-max-volume V (default 0: use coarse-cell fraction below)\n"
         << "  --phase-cleanup-max-cell-fraction F (default 0.25, per-component physical volume allowance)\n"
         << "  --phase-cleanup-max-total-fraction F (default 0: report cumulative loss without a hard cap)\n"
@@ -356,13 +347,13 @@ int main(int argc, char **argv) {
       unsupportedPressureTreatment == UnsupportedPressureTreatment::Cleanup;
   if(iproc == 0) {
     std::cout << "Unsupported pressure treatment: "
-              << (permanentPhaseCleanup ? "quantitative coarse support with permanent fine-Psi cleanup" :
+              << (permanentPhaseCleanup ? "certified mean-free pressure support with permanent fine-Psi cleanup" :
                   legacyPressureReclassification ? "legacy fine-cell reclassification" :
                   unsupportedPressureTreatment == UnsupportedPressureTreatment::MeanFree ?
                   "mean-free coarse-cell stabilization" : "off (ordinary ghost penalty retained)")
               << ", gamma = " << unsupportedPressureGamma << std::endl;
     if(!legacyPressureReclassification && levelOffsetPsi > 0)
-      std::cout << "Navier-Stokes retains the original finest Psi; auxiliary Psi projection is disabled in this mode." << std::endl;
+      std::cout << "Navier-Stokes uses the finalized finest Psi; auxiliary Psi projection is disabled in this mode." << std::endl;
   }
 
   //simulation setting
@@ -711,9 +702,15 @@ int main(int argc, char **argv) {
         parameters.levelC=levelC; parameters.levelF=levelF;
         parameters.axisymmetric=axisymmetric!=0; parameters.axisCoordinate=axisCoordinate;
         parameters.dt=flowDt;
+        parameters.gamma=unsupportedPressureGamma;
         parameters.rho={{properties.rho1,properties.rho2}};
         parameters.mu={{properties.mu1,properties.mu2}};
         parameters.velocityNames=vName;
+        parameters.pressureNames=pName;
+        parameters.fixPressureAtOnePoint=true;
+        parameters.gaugeTarget=(simulation==SimulationCase::PI) ?
+            std::vector<double>{0.075,0.075,0.} : std::vector<double>{xmin,ymin,zmin};
+        parameters.gaugeTarget.resize(dim);
         parameters.psiName=psiName; parameters.colorName=cName;
         unsupported_phase_cleanup::DriverOptions driver;
         driver.maximumCoarseCellFraction=phaseCleanupOptions.maxCellVolumeFraction;
@@ -935,7 +932,8 @@ int main(int argc, char **argv) {
                                       std::vector<double> {0.075, 0.075, 0.} :
                                       std::vector<double> {xmin, ymin, zmin};
         xtarget.resize(dim);
-        SetUnphysicalPressureDofs(mlSol2, cName, pName, 0, levelC - level0, xtarget, true);
+        SetUnphysicalPressureDofs(mlSol2, cName, pName, 0, levelC - level0, xtarget, true,
+                                 permanentPhaseCleanup);
 
         MultiLevelProblem mlProb2(&mlSol2);
         MultiLevelProblem mlProb3(&mlSol3);

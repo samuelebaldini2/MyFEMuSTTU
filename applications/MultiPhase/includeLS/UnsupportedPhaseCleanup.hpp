@@ -1,10 +1,11 @@
 #pragma once
 
 // FEMuS adapter for quantitative unsupported-phase selection.  Element
-// moments are reduced to their coarse-cell owner.  Only scalar summaries,
-// mesh metadata and sparse velocity loads are replicated; there is no dense
-// cluster matrix and no component-DOF limit.
+// phase moments are reduced to their coarse-cell owner. Diagnostics replicate
+// bounded 4x4/8x8 element covariances, scalar/mesh records and sparse coupling
+// entries; there is no dense cluster matrix and no component-DOF limit.
 #include "UnsupportedPhaseCleanupCore.hpp"
+#include "MeanFreePressure.hpp"
 #include "MultiLevelSolution.hpp"
 #include "utils/TwoPhaseQuadrature.hpp"
 #include <mpi.h>
@@ -28,8 +29,12 @@ struct FEMParameters {
   unsigned levelC = 0, levelF = 0;
   bool axisymmetric = false;
   double axisCoordinate = 0., dt = 0.;
+  double gamma = 0.01;
   std::array<double,2> rho = {{1.,1.}}, mu = {{1.,1.}};
   std::vector<std::string> velocityNames;
+  std::vector<std::string> pressureNames;
+  bool fixPressureAtOnePoint = false;
+  std::vector<double> gaugeTarget;
   std::string psiName = "Psi", colorName = "C";
 };
 
@@ -45,7 +50,7 @@ typedef std::vector<std::vector<std::vector<std::vector<std::pair<unsigned,doubl
 
 struct FEMReport {
   Analysis analysis;
-  MeanResult means;
+  CertificateResult certificate;
   Decision decision;
   // Owned finest elements, including copies of unrefined leaves.  Reference
   // maps are exchanged to child owners, never replicated on the fine mesh.
@@ -186,17 +191,18 @@ struct CoarseRecord {
   CellSummary summary;
   unsigned geometry=0;
   std::vector<std::vector<double>> coordinates;
+  std::vector<Id> rawPressureDofs;
   std::vector<Id> velocityDofs;
 };
 
 inline void WriteCoarse(Bytes& b,const CoarseRecord& c) {
   Put(b,c.summary.id);Put(b,c.summary.nativeLevel);Put(b,c.summary.categoricalC);Put(b,c.geometry);
-  PutIds(b,c.summary.pressureIndependentDofs);PutIds(b,c.summary.neighbors);PutIds(b,c.velocityDofs);
+  PutIds(b,c.summary.pressureIndependentDofs);PutIds(b,c.summary.neighbors);PutIds(b,c.rawPressureDofs);PutIds(b,c.velocityDofs);
   Put(b,unsigned(c.coordinates.size()));for(const auto& x:c.coordinates)PutVector(b,x);
 }
 inline CoarseRecord ReadCoarse(const Bytes& b,std::size_t& at) {
   CoarseRecord c;c.summary.id=Get<Id>(b,at);c.summary.nativeLevel=Get<unsigned>(b,at);c.summary.categoricalC=Get<double>(b,at);c.geometry=Get<unsigned>(b,at);
-  c.summary.pressureIndependentDofs=GetIds(b,at);c.summary.neighbors=GetIds(b,at);c.velocityDofs=GetIds(b,at);
+  c.summary.pressureIndependentDofs=GetIds(b,at);c.summary.neighbors=GetIds(b,at);c.rawPressureDofs=GetIds(b,at);c.velocityDofs=GetIds(b,at);
   const unsigned dim=Get<unsigned>(b,at);if(dim!=2&&dim!=3)throw std::runtime_error("Invalid cleanup dimension");
   c.coordinates.resize(dim);for(auto& x:c.coordinates)x=GetVector(b,at);return c;
 }
@@ -219,23 +225,30 @@ struct Moments {
   unsigned n=0;
   std::vector<double> full;
   std::array<std::vector<double>,2> phase;
-  std::array<std::map<Id,double>,2> load;
+  // One sparse velocity-row map per material, with the fixed 4/8 local raw
+  // Q1 pressure columns. Pressure is deliberately not condensed: the
+  // certificate uses an enlarged space containing the conforming one.
+  std::array<std::map<Id,std::vector<double>>,2> coupling;
   double unweightedVolume=0.;
   explicit Moments(unsigned np=0):n(np),full(np*np,0.){for(auto& v:phase)v.assign(np*np,0.);}
   void Add(const Moments& other) {
     if(n!=other.n)throw std::runtime_error("Inconsistent cleanup element moments");
     unweightedVolume+=other.unweightedVolume;
     for(std::size_t i=0;i<full.size();++i){full[i]+=other.full[i];for(unsigned s=0;s<2;++s)phase[s][i]+=other.phase[s][i];}
-    for(unsigned s=0;s<2;++s)for(auto value:other.load[s])load[s][value.first]+=value.second;
+    for(unsigned s=0;s<2;++s)for(const auto& value:other.coupling[s]) {
+      if(value.second.size()!=n)throw std::runtime_error("Bad pressure coupling row length");
+      auto& row=coupling[s][value.first];if(row.empty())row.assign(n,0.);
+      for(unsigned j=0;j<n;++j)row[j]+=value.second[j];
+    }
   }
 };
 inline void WriteMoments(Bytes& b,Id id,const Moments& m) {
   Put(b,id);Put(b,m.n);Put(b,m.unweightedVolume);PutVector(b,m.full);
-  for(unsigned s=0;s<2;++s){PutVector(b,m.phase[s]);Put(b,Id(m.load[s].size()));for(auto v:m.load[s]){Put(b,v.first);Put(b,v.second);}}
+  for(unsigned s=0;s<2;++s){PutVector(b,m.phase[s]);Put(b,Id(m.coupling[s].size()));for(const auto& v:m.coupling[s]){Put(b,v.first);PutVector(b,v.second);}}
 }
 inline std::pair<Id,Moments> ReadMoments(const Bytes& b,std::size_t& at) {
   const Id id=Get<Id>(b,at);Moments m(Get<unsigned>(b,at));m.unweightedVolume=Get<double>(b,at);m.full=GetVector(b,at);
-  for(unsigned s=0;s<2;++s){m.phase[s]=GetVector(b,at);const Id n=Get<Id>(b,at);for(Id i=0;i<n;++i){const Id dof=Get<Id>(b,at);m.load[s][dof]+=Get<double>(b,at);}}
+  for(unsigned s=0;s<2;++s){m.phase[s]=GetVector(b,at);const Id n=Get<Id>(b,at);for(Id i=0;i<n;++i){const Id dof=Get<Id>(b,at);auto row=GetVector(b,at);if(row.size()!=m.n||!m.coupling[s].insert({dof,std::move(row)}).second)throw std::runtime_error("Bad pressure coupling record");}}
   return {id,m};
 }
 
@@ -243,6 +256,64 @@ inline std::vector<std::vector<double>> Coordinates(femus::Mesh& mesh,unsigned e
   const unsigned dim=mesh.GetDimension(),n=mesh.GetElementDofNumber(e,2);
   std::vector<std::vector<double>> x(dim,std::vector<double>(n));
   for(unsigned i=0;i<n;++i){const unsigned id=mesh.GetSolutionDof(i,e,2);for(unsigned d=0;d<dim;++d)x[d][i]=(*mesh._topology->_Sol[d])(id);}return x;
+}
+
+struct PressureReference {
+  std::array<std::vector<double>,2> covariance, weight;
+};
+
+// Reproduce AssembleMeanFreePressure's actual coefficient and full-cell
+// quadrature. h is the average of ALL vertex-pair distances, not V^(1/d).
+inline PressureReference FullCellPressureReference(femus::Mesh& mesh,
+    const CoarseRecord& cell,const FEMParameters& parameters) {
+  const unsigned dim=mesh.GetDimension(),n=cell.rawPressureDofs.size();
+  const auto* feX=mesh._finiteElement[cell.geometry][2];
+  const auto* feP=mesh._finiteElement[cell.geometry][0];
+  double h=0.;unsigned pairs=0;
+  for(unsigned i=0;i<n;++i)for(unsigned j=i+1;j<n;++j) {
+    double squared=0.;for(unsigned d=0;d<dim;++d) {
+      const double dx=cell.coordinates[d][i]-cell.coordinates[d][j];squared+=dx*dx;
+    }
+    h+=std::sqrt(squared);++pairs;
+  }
+  if(!pairs)throw std::runtime_error("Invalid pressure reference vertex layout");
+  h/=pairs;
+  const unsigned nq=feX->GetGaussPointNumber();
+  std::vector<double> weights(nq),phi,gradient,xi(dim),nodalMass(n,0.);
+  std::vector<std::vector<double>> shapes(nq);
+  for(unsigned q=0;q<nq;++q) {
+    double w=0.;feX->Jacobian(cell.coordinates,q,w,phi,gradient);
+    if(!(w>0.)||!std::isfinite(w))throw std::runtime_error("Nonpositive full-cell pressure reference weight");
+    for(unsigned d=0;d<dim;++d)xi[d]=feX->GetGaussRule().GetGaussCoordinatePointer(d)[q];
+    feP->GetPhi(shapes[q],xi);
+    if(shapes[q].size()!=n)throw std::runtime_error("Pressure reference basis size mismatch");
+    double radius=1.;
+    if(parameters.axisymmetric) {
+      radius=-parameters.axisCoordinate;
+      for(unsigned i=0;i<phi.size();++i)radius+=cell.coordinates[0][i]*phi[i];
+      if(!std::isfinite(radius)||radius < -1.e-12)throw std::runtime_error("Negative pressure reference radius");
+      radius=std::max(0.,radius);
+    }
+    weights[q]=w*radius;
+    for(unsigned i=0;i<n;++i) {
+      if(!std::isfinite(shapes[q][i])||shapes[q][i]<0.)
+        throw std::runtime_error("Raw Q1 pressure lumping requires nonnegative full-cell shapes");
+      nodalMass[i]+=weights[q]*shapes[q][i];
+    }
+  }
+  PressureReference result;
+  for(unsigned s=0;s<2;++s) {
+    const double tau=unsupported_pressure::MeanFreePressureCoefficient(1.,parameters.mu[s],parameters.rho[s],h,parameters.dt);
+    const double coefficient=unsupported_pressure::MeanFreePressureCoefficient(parameters.gamma,parameters.mu[s],parameters.rho[s],h,parameters.dt);
+    result.covariance[s]=unsupported_pressure::BuildMeanFreePressureMatrix(weights,shapes,coefficient);
+    result.weight[s].resize(n);
+    for(unsigned i=0;i<n;++i) {
+      result.weight[s][i]=tau*nodalMass[i];
+      if(!(result.weight[s][i]>0.)||!std::isfinite(result.weight[s][i]))
+        throw std::runtime_error("Nonpositive raw pressure reference mass");
+    }
+  }
+  return result;
 }
 
 inline void WriteSummary(Bytes& b,const CellSummary& c) {
@@ -264,8 +335,12 @@ inline FEMReport AnalyzeFEM(femus::MultiLevelSolution& solution,const FEMParamet
     detail::ValidateOptions(options);
     if(parameters.levelF<parameters.levelC||parameters.levelF>=hierarchy.GetNumberOfLevels()||
        (dim!=2&&dim!=3)||parameters.velocityNames.size()!=dim||parameters.dt<=0.||!std::isfinite(parameters.dt)||
+       !(parameters.gamma>0.)||!std::isfinite(parameters.gamma)||
+       (!parameters.pressureNames.empty()&&parameters.pressureNames.size()!=2)||
+       (parameters.fixPressureAtOnePoint&&parameters.gaugeTarget.size()!=dim)||
        (parameters.axisymmetric&&dim!=2)||solution.GetSolutionType(psiIndex)!=2||!cutRule)
       throw std::runtime_error("Invalid cleanup FEM configuration");
+    for(double x:parameters.gaugeTarget)if(!std::isfinite(x))throw std::runtime_error("Invalid pressure gauge target");
     for(unsigned s=0;s<2;++s)if(parameters.rho[s]<0.||parameters.mu[s]<=0.||!std::isfinite(parameters.rho[s])||!std::isfinite(parameters.mu[s]))throw std::runtime_error("Invalid cleanup material coefficient");
     if(TwoPhaseCutDetection()!=CutFemLevelSetData::Detection::Precise)
       throw std::runtime_error("Permanent phase cleanup requires precise cut detection");
@@ -286,6 +361,26 @@ inline FEMReport AnalyzeFEM(femus::MultiLevelSolution& solution,const FEMParamet
   });
   const Bytes fixedAll=Gather(fixedLocal);
   LocalStage("velocity fixed set",[&](){std::size_t at=0;while(at<fixedAll.size())fixedVelocity.insert(Get<Id>(fixedAll,at));});
+  std::array<std::set<Id>,2> fixedPressure;
+  Bytes pressureFixedLocal;
+  LocalStage("pressure boundary constraints",[&](){
+    for(unsigned s=0;s<parameters.pressureNames.size();++s) {
+      const unsigned index=solution.GetIndex(parameters.pressureNames[s].c_str());
+      if(solution.GetSolutionType(index)!=0)throw std::runtime_error("Cleanup requires continuous Q1 pressure");
+      for(unsigned i=coarse._dofOffset[0][rank];i<coarse._dofOffset[0][rank+1];++i) {
+        const double bc=(*coarseState._Bdc[index])(i);
+        if(!std::isfinite(bc))throw std::runtime_error("Invalid pressure boundary flag");
+        const auto& dependency=Masters(pressureDependencies,i);
+        // The framework pins raw row coordinates after P^T K P. A zero
+        // slave row does not independently constrain all of its masters.
+        if(bc<0.5&&dependency.size()==1&&dependency.front().first==i&&std::abs(dependency.front().second-1.)<=1.e-12) {
+          Put(pressureFixedLocal,s);Put(pressureFixedLocal,Id(i));
+        }
+      }
+    }
+  });
+  const Bytes pressureFixedAll=Gather(pressureFixedLocal);
+  LocalStage("pressure fixed set",[&](){std::size_t at=0;while(at<pressureFixedAll.size()){const unsigned s=Get<unsigned>(pressureFixedAll,at);fixedPressure.at(s).insert(Get<Id>(pressureFixedAll,at));}});
 
   Bytes coarseLocal;std::map<Id,CoarseRecord> cells;
   LocalStage("coarse metadata",[&](){
@@ -294,7 +389,10 @@ inline FEMReport AnalyzeFEM(femus::MultiLevelSolution& solution,const FEMParamet
       if(c.geometry!=(dim==2?QUAD:HEX))throw std::runtime_error("Cleanup supports QUAD9/HEX27 meshes");
       if(coarse.GetElementDofNumber(e,0)!=(1u<<dim)||coarse.GetElementDofNumber(e,2)!=(dim==2?9u:27u))throw std::runtime_error("Unexpected cleanup finite-element layout");
       std::set<Id> masters;
-      for(unsigned i=0;i<coarse.GetElementDofNumber(e,0);++i)for(auto value:Masters(pressureDependencies,coarse.GetSolutionDof(i,e,0)))masters.insert(value.first);
+      for(unsigned i=0;i<coarse.GetElementDofNumber(e,0);++i) {
+        const Id raw=coarse.GetSolutionDof(i,e,0);c.rawPressureDofs.push_back(raw);
+        for(auto value:Masters(pressureDependencies,raw))masters.insert(value.first);
+      }
       c.summary.pressureIndependentDofs.assign(masters.begin(),masters.end());
       for(unsigned f=0;f<coarse.GetElementFaceNumber(e);++f){const int neighbor=coarse.el->GetFaceElementIndex(e,f)-1;if(neighbor>=0)c.summary.neighbors.push_back(static_cast<Id>(neighbor));}
       for(unsigned i=0;i<coarse.GetElementDofNumber(e,2);++i)c.velocityDofs.push_back(coarse.GetSolutionDof(i,e,2));
@@ -303,6 +401,42 @@ inline FEMReport AnalyzeFEM(femus::MultiLevelSolution& solution,const FEMParamet
   });
   const Bytes coarseAll=Gather(coarseLocal);
   LocalStage("coarse reconstruction",[&](){std::size_t at=0;while(at<coarseAll.size()){CoarseRecord c=ReadCoarse(coarseAll,at);if(!cells.insert({c.summary.id,c}).second)throw std::runtime_error("Duplicate coarse cleanup element");}});
+  Id gaugeDof=std::numeric_limits<Id>::max();unsigned gaugePhase=0;
+  LocalStage("pressure support and independent gauge",[&](){
+    std::array<std::set<Id>,2> active;
+    for(const auto& entry:cells)for(unsigned s=0;s<2;++s) {
+      const double color=entry.second.summary.categoricalC;
+      if(s==0?color>=0.1:color<=0.9)
+        active[s].insert(entry.second.rawPressureDofs.begin(),entry.second.rawPressureDofs.end());
+    }
+    // Match SetUnphysicalPressureDofs: an independent coordinate with no
+    // raw phase support is fixed, even if it is used by an AMR slave.
+    for(const auto& entry:pressureDependencies)
+      if(entry.second.size()==1&&entry.second.front().first==entry.first&&std::abs(entry.second.front().second-1.)<=1.e-12)
+        for(unsigned s=0;s<2;++s)if(!active[s].count(entry.first))fixedPressure[s].insert(entry.first);
+    if(parameters.fixPressureAtOnePoint) {
+      double best=std::numeric_limits<double>::infinity();Id selected=std::numeric_limits<Id>::max();
+      for(const auto& entry:cells) {
+        const CoarseRecord& c=entry.second;
+        for(unsigned i=0;i<c.rawPressureDofs.size();++i) {
+          const Id raw=c.rawPressureDofs[i];const auto& dependency=Masters(pressureDependencies,raw);
+          if(dependency.size()!=1||dependency.front().first!=raw||std::abs(dependency.front().second-1.)>1.e-12||
+             (!active[0].count(raw)&&!active[1].count(raw)))continue;
+          double distance=0.;for(unsigned d=0;d<dim;++d){const double dx=c.coordinates[d][i]-parameters.gaugeTarget[d];distance+=dx*dx;}
+          if(!std::isfinite(distance))throw std::runtime_error("Nonfinite pressure gauge distance");
+          if(distance<best||(distance==best&&raw<selected)){best=distance;selected=raw;}
+        }
+      }
+      if(selected==std::numeric_limits<Id>::max())throw std::runtime_error("No supported independent pressure gauge DOF");
+      gaugeDof=selected;gaugePhase=active[0].count(selected)?0:1;
+    }
+  });
+
+  std::map<Id,PressureReference> pressureReference;
+  LocalStage("full-cell mean-free reference",[&](){
+    for(unsigned e=coarse._elementOffset[rank];e<coarse._elementOffset[rank+1];++e)
+      pressureReference.insert({e,FullCellPressureReference(coarse,cells.at(e),parameters)});
+  });
 
   // Full-cell mass/viscous reference energy on constrained velocity shapes.
   // At each point, |sum_j a_j v_j|^2 <= m sum_j |a_j v_j|^2,
@@ -377,7 +511,11 @@ inline FEMReport AnalyzeFEM(femus::MultiLevelSolution& solution,const FEMParamet
             for(unsigned j=0;j<c.velocityDofs.size();++j)for(auto expansion:Masters(velocityDependencies,c.velocityDofs[j]))for(unsigned d=0;d<dim;++d){
               const Id id=Id(d)*nVelocity+expansion.first;if(fixedVelocity.count(id))continue;
               const double divergence=radius*gradient[j*dim+d]+(parameters.axisymmetric&&d==0?phi[j]:0.);
-              for(unsigned s=0;s<2;++s)moments.load[s][id]+=-weight*fractions[s]*divergence*expansion.second;
+              for(unsigned s=0;s<2;++s) {
+                auto& row=moments.coupling[s][id];if(row.empty())row.assign(np,0.);
+                const double value=-weight*fractions[s]*divergence*expansion.second;
+                for(unsigned i=0;i<np;++i)row[i]+=value*phiP[i];
+              }
             }
           }
         }
@@ -412,8 +550,10 @@ inline FEMReport AnalyzeFEM(femus::MultiLevelSolution& solution,const FEMParamet
       if(!q.valid){std::ostringstream message;message<<"Cell "<<e<<": "<<q.reason;throw std::runtime_error(message.str());}
       if(!(m.unweightedVolume>0.))throw std::runtime_error("Nonpositive coarse-cell volume");
       c.volume=q.volume;c.phaseVolume=q.phaseVolume;c.theta=q.theta;
-      const double h=std::pow(m.unweightedVolume,1./double(dim));
-      for(unsigned s=0;s<2;++s)c.pressureReferenceMass[s]=c.volume/(parameters.mu[s]+parameters.rho[s]*h*h/parameters.dt);
+      for(unsigned s=0;s<2;++s) {
+        c.pressureReferenceMass[s]=0.;
+        for(double value:pressureReference.at(e).weight[s])c.pressureReferenceMass[s]+=value;
+      }
       WriteSummary(summaryLocal,c);
     }
   });
@@ -428,23 +568,88 @@ inline FEMReport AnalyzeFEM(femus::MultiLevelSolution& solution,const FEMParamet
     report.analysis=Analyze(ordered,parameters.levelC,options);
   });
   std::map<Id,std::size_t> cellIndex;for(std::size_t i=0;i<report.analysis.cells.size();++i)cellIndex[report.analysis.cells[i].id]=i;
-  Bytes loadsLocal,diagonalBytes;
-  LocalStage("mean load records",[&](){
-    for(const auto& item:moments){const std::size_t index=cellIndex.at(item.first);for(unsigned s=0;s<2;++s){const std::size_t group=report.analysis.meanGroupOfCell[s][index];
-      if(group==npos||report.analysis.meanGroups[group].hasPureBulk)continue;
-      for(auto entry:item.second.load[s])if(entry.second!=0.){Put(loadsLocal,Id(group));Put(loadsLocal,entry.first);Put(loadsLocal,entry.second);}}}
+  const auto stabilized=[&](std::size_t index,unsigned phase) {
+    const CellSummary& c=report.analysis.cells[index];
+    const std::size_t component=report.analysis.componentOfCell[phase][index];
+    return c.nativeLevel==parameters.levelC&&std::abs(c.categoricalC-.5)<.1&&
+        component!=npos&&!report.analysis.components[component].hasPureRoot;
+  };
+  std::array<std::set<Id>,2> exterior=fixedPressure;
+  LocalStage("supported exterior pressure dependencies",[&](){
+    bool supportedExterior=false;
+    for(std::size_t i=0;i<report.analysis.cells.size();++i)for(unsigned s=0;s<2;++s)
+      if(report.analysis.cells[i].present[s]&&!stabilized(i,s)) {
+        supportedExterior=true;
+        const auto& ids=report.analysis.cells[i].pressureIndependentDofs;
+        exterior[s].insert(ids.begin(),ids.end());
+      }
+    // A gauge inside a tiny tested component can move its weak relative
+    // pressure mean into the excluded bulk. Do not use that artificial pin
+    // in a restricted-space certificate. It is valid when the tested cells
+    // cover both complete active pressure spaces; physical BC pins remain.
+    if(!supportedExterior&&parameters.fixPressureAtOnePoint)
+      exterior[gaugePhase].insert(gaugeDof);
+  });
+  Bytes stabilizationLocal,nodesLocal,couplingLocal,diagonalBytes;
+  LocalStage("combined pressure certificate records",[&](){
+    for(const auto& item:moments) {
+      const std::size_t index=cellIndex.at(item.first);
+      const CoarseRecord& cell=cells.at(item.first);
+      const PressureReference& reference=pressureReference.at(item.first);
+      for(unsigned s=0;s<2;++s)if(stabilized(index,s)) {
+        Put(stabilizationLocal,item.first);Put(stabilizationLocal,s);
+        PutIds(stabilizationLocal,cell.rawPressureDofs);PutVector(stabilizationLocal,reference.covariance[s]);
+        for(unsigned i=0;i<cell.rawPressureDofs.size();++i) {
+          const Id raw=cell.rawPressureDofs[i];bool anchored=true;
+          for(auto dependency:Masters(pressureDependencies,raw))
+            if(!exterior[s].count(dependency.first))anchored=false;
+          Put(nodesLocal,s);Put(nodesLocal,raw);Put(nodesLocal,reference.weight[s][i]);Put(nodesLocal,unsigned(anchored));
+        }
+        for(const auto& row:item.second.coupling[s])for(unsigned i=0;i<cell.rawPressureDofs.size();++i)
+          if(row.second[i]!=0.) {
+            Put(couplingLocal,s);Put(couplingLocal,cell.rawPressureDofs[i]);Put(couplingLocal,row.first);Put(couplingLocal,row.second[i]);
+          }
+      }
+    }
     for(auto entry:diagonalLocal){Put(diagonalBytes,entry.first);Put(diagonalBytes,entry.second);}
   });
-  const Bytes loadsAll=Gather(loadsLocal),diagonalAll=Gather(diagonalBytes);
-  LocalStage("mean support and removal selection",[&](){
-    std::map<Id,double> diagonal;std::size_t at=0;while(at<diagonalAll.size()){const Id id=Get<Id>(diagonalAll,at);diagonal[id]+=Get<double>(diagonalAll,at);}
-    std::map<std::size_t,MeanLoad> indexed;at=0;while(at<loadsAll.size()){const std::size_t group=static_cast<std::size_t>(Get<Id>(loadsAll,at));const Id id=Get<Id>(loadsAll,at);MeanLoad& load=indexed[group];load.group=group;load.values[id]+=Get<double>(loadsAll,at);}
-    // Explicit empty load records distinguish a zero coupling from missing data.
-    for(std::size_t g=0;g<report.analysis.meanGroups.size();++g)if(!report.analysis.meanGroups[g].hasPureBulk)indexed[g].group=g;
-    std::vector<MeanLoad> loads;for(auto& entry:indexed)loads.push_back(std::move(entry.second));
-    report.means=EvaluateMeanCoupling(report.analysis,loads,diagonal,options);report.decision=Decide(report.analysis,report.means,options);
+  const Bytes stabilizationAll=Gather(stabilizationLocal),nodesAll=Gather(nodesLocal),
+      couplingAll=Gather(couplingLocal),diagonalAll=Gather(diagonalBytes);
+  LocalStage("combined pressure support and removal selection",[&](){
+    CertificateInput input;std::size_t at=0;
+    while(at<stabilizationAll.size()) {
+      StabilizedCell cell;cell.cell=Get<Id>(stabilizationAll,at);cell.phase=Get<unsigned>(stabilizationAll,at);
+      cell.rawPressureDofs=GetIds(stabilizationAll,at);cell.covariance=GetVector(stabilizationAll,at);input.cells.push_back(std::move(cell));
+    }
+    at=0;while(at<nodesAll.size()) {
+      PressureNode node;node.phase=Get<unsigned>(nodesAll,at);node.rawDof=Get<Id>(nodesAll,at);
+      node.referenceWeight=Get<double>(nodesAll,at);node.anchored=Get<unsigned>(nodesAll,at)!=0;input.pressureNodes.push_back(node);
+    }
+    at=0;while(at<couplingAll.size()) {
+      PressureCoupling value;value.phase=Get<unsigned>(couplingAll,at);value.rawPressureDof=Get<Id>(couplingAll,at);
+      value.velocityDof=Get<Id>(couplingAll,at);value.value=Get<double>(couplingAll,at);input.coupling.push_back(value);
+    }
+    at=0;while(at<diagonalAll.size()){const Id id=Get<Id>(diagonalAll,at);input.velocityDiagonal[id]+=Get<double>(diagonalAll,at);}
+    report.certificate=CertifyPressureSupport(input,options);
+    report.decision=DecideCertified(report.analysis,report.certificate,options);
+    if(!(report.certificate.lowerBound>=options.minimumSupport)&&report.decision.removals.empty())
+      throw std::runtime_error("Pressure support certificate failed without a removable component");
+    // Convert one smallest failed component, then rebuild both materials'
+    // certificates. Its replacement phase can support other candidates;
+    // simultaneous deletion would be unnecessary or contradictory.
+    if(!report.decision.removals.empty()) {
+      const auto selected=std::min_element(report.decision.removals.begin(),report.decision.removals.end(),
+          [](const Removal& a,const Removal& b) {
+            if(a.volume!=b.volume)return a.volume<b.volume;
+            if(a.phase!=b.phase)return a.phase<b.phase;
+            return a.component<b.component;
+          });
+      Removal removal=*selected;report.decision.removals.clear();report.decision.removals.push_back(std::move(removal));
+      report.decision.proposedRemovalVolume={{0.,0.}};
+      report.decision.proposedRemovalVolume[report.decision.removals.front().phase]=report.decision.removals.front().volume;
+    }
     std::map<Id,unsigned char> removed;
-    for(const Removal& r:report.decision.removals)for(Id cell:r.cells){const unsigned char phase=static_cast<unsigned char>(r.phase+1);auto p=removed.insert({cell,phase});if(!p.second&&p.first->second!=phase)throw std::runtime_error("Both phases fail on the same coarse cell. The support/mean test has no accepted bulk reference for either material; permanent cleanup cannot choose which physical phase to remove.");}
+    for(const Removal& r:report.decision.removals)for(Id cell:r.cells)removed[cell]=static_cast<unsigned char>(r.phase+1);
     Mesh& fine=*hierarchy.GetLevel(parameters.levelF);report.localRemovalPhase.assign(fine._elementOffset[rank+1]-fine._elementOffset[rank],0);
     for(unsigned e=fine._elementOffset[rank];e<fine._elementOffset[rank+1];++e){const Id parent=report.localFinestParent.at(e-fine._elementOffset[rank]);auto found=removed.find(parent);if(found!=removed.end())report.localRemovalPhase[e-fine._elementOffset[rank]]=found->second;}
   });

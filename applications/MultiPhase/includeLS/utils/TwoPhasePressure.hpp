@@ -1,6 +1,7 @@
 #pragma once
 
 #include "TwoPhaseQuadrature.hpp"
+#include <stdexcept>
 
 std::unique_ptr<NumericVector> ComputePressureGPAnchoredElements(MultiLevelSolution& mlSol, const std::string& CName, const bool P1, const unsigned level, const unsigned levelC)  {
   Mesh* msh = mlSol.GetMultilevelMesh()->GetLevel(level);
@@ -250,7 +251,11 @@ void ReclassifyUnsupportedPressureCells(MultiLevelSolution& mlSol, const std::st
   solC->close();
 }
 
-void SetUnphysicalPressureDofs(MultiLevelSolution& mlSol, const std::string& CName, const std::vector<std::string>& PName, const unsigned level0, const unsigned level1, const std::vector<double>& xtarget, const bool fixPressureAtOnePoint) {
+// independentGaugeOnly is used by ex46's certified cleanup.  A native AMR
+// slave is eliminated by pressure constraint condensation; fixing that dummy
+// coordinate does not impose a gauge on the independent pressure field.
+// Keep the historical selection for other callers unless explicitly enabled.
+void SetUnphysicalPressureDofs(MultiLevelSolution& mlSol, const std::string& CName, const std::vector<std::string>& PName, const unsigned level0, const unsigned level1, const std::vector<double>& xtarget, const bool fixPressureAtOnePoint, const bool independentGaugeOnly = false) {
   if (PName.size() != 2) {
     std::cout << "Error! Expected two pressure fields.\n";
     abort();
@@ -277,6 +282,8 @@ void SetUnphysicalPressureDofs(MultiLevelSolution& mlSol, const std::string& CNa
     std::cout << "Error! Pressure fields must have the same FE type.\n";
     abort();
   }
+  if(independentGaugeOnly && solPType[0] != 0u)
+    throw std::invalid_argument("Independent pressure gauge selection requires continuous Q1 pressure.");
 
   for (unsigned l = level0; l <= level1; ++l) {
     Mesh& msh = *mlMsh.GetLevel(l);
@@ -294,8 +301,8 @@ void SetUnphysicalPressureDofs(MultiLevelSolution& mlSol, const std::string& CNa
     auto& solP1Bdc = (mlSol.GetSolutionLevel(l))->_Bdc[solPIndex[0]];
     auto& solP2Bdc = (mlSol.GetSolutionLevel(l))->_Bdc[solPIndex[1]];
 
-    NumericVector* supportP1 = NumericVector::build().release();
-    NumericVector* supportP2 = NumericVector::build().release();
+    auto supportP1 = NumericVector::build();
+    auto supportP2 = NumericVector::build();
 
     supportP1->init(*solP1);
     supportP2->init(*solP2);
@@ -345,6 +352,34 @@ void SetUnphysicalPressureDofs(MultiLevelSolution& mlSol, const std::string& CNa
     if(fixPressureAtOnePoint) {
       double minDistance = std::numeric_limits<double>::max();
       int minDof = -1;
+      const unsigned noDof = std::numeric_limits<unsigned>::max();
+      unsigned independentMinDof = noDof;
+      std::unique_ptr<NumericVector> independent;
+      if(independentGaugeOnly) {
+        independent=NumericVector::build();
+        independent->init(*solP1);
+        independent->zero();
+        const auto& restriction=msh.GetAmrRestrictionMap().at(solPType[0]);
+        int valid=1,allValid=0;
+        for(unsigned dof=firstDof;dof<lastDof;++dof) {
+          independent->set(dof,1.);
+          const auto row=restriction.find(dof);
+          if(row==restriction.end()) continue;
+          const auto diagonal=row->second.find(dof);
+          if(diagonal==row->second.end() || !std::isfinite(diagonal->second)) {
+            valid=0;
+            continue;
+          }
+          if(std::abs(diagonal->second)<1.e-13) {
+            independent->set(dof,0.);
+            for(const auto& entry:row->second)
+              if(!std::isfinite(entry.second) || std::abs(entry.second)>=1.e-13) valid=0;
+          } else if(std::abs(diagonal->second-1.)>1.e-12) valid=0;
+        }
+        MPI_Allreduce(&valid,&allValid,1,MPI_INT,MPI_MIN,MPI_COMM_WORLD);
+        if(!allValid) throw std::runtime_error("Invalid native AMR map in independent pressure gauge selection.");
+        independent->close();
+      }
 
       for (unsigned iel = msh._elementOffset[iproc]; iel < msh._elementOffset[iproc + 1]; ++iel) {
         const unsigned nDofP = msh.GetElementDofNumber(iel, solPType[0]);
@@ -372,7 +407,10 @@ void SetUnphysicalPressureDofs(MultiLevelSolution& mlSol, const std::string& CNa
           for (unsigned i = 0; i < nDofP; ++i) {
             const unsigned dof = msh.GetSolutionDof(i, iel, solPType[0]);
 
-            if (dof < firstDof || dof >= lastDof) continue;
+            if (!independentGaugeOnly && (dof < firstDof || dof >= lastDof)) continue;
+            // Any incident element may propose a node.  Its owner need not
+            // own that element after a selective level repartition.
+            if (independentGaugeOnly && (*independent)(dof)<0.5) continue;
 
             const unsigned xDof = msh.GetSolutionDof(i, iel, 2);
             double distance2 = 0.0;
@@ -382,26 +420,40 @@ void SetUnphysicalPressureDofs(MultiLevelSolution& mlSol, const std::string& CNa
               distance2 += dx * dx;
             }
 
-            if (((*supportP1)(dof) > 0.5 || (*supportP2)(dof) > 0.5) && distance2 < minDistance) {
+            const bool nearer=distance2<minDistance ||
+                (independentGaugeOnly && distance2==minDistance && dof<independentMinDof);
+            if (((*supportP1)(dof) > 0.5 || (*supportP2)(dof) > 0.5) && nearer) {
               minDistance = distance2;
-              minDof = static_cast<int>(dof);
+              if(independentGaugeOnly) independentMinDof=dof;
+              else minDof = static_cast<int>(dof);
             }
           }
         }
       }
 
-      struct {
-        double value;
-        int index;
-      } localMin, globalMin;
+      unsigned gaugeDof=noDof;
+      if(independentGaugeOnly) {
+        // The exact same distance/ID ordering is used by the cleanup adapter.
+        // Separate unsigned-ID reduction avoids the legacy signed-int limit.
+        double globalDistance=0.;
+        MPI_Allreduce(&minDistance,&globalDistance,1,MPI_DOUBLE,MPI_MIN,MPI_COMM_WORLD);
+        const unsigned localDof=minDistance==globalDistance ? independentMinDof : noDof;
+        MPI_Allreduce(&localDof,&gaugeDof,1,MPI_UNSIGNED,MPI_MIN,MPI_COMM_WORLD);
+        if(gaugeDof==noDof)
+          throw std::runtime_error("No supported independent pressure DOF is available for the pressure gauge.");
+      } else {
+        struct {
+          double value;
+          int index;
+        } localMin, globalMin;
+        localMin.value = minDistance;
+        localMin.index = minDof;
+        MPI_Allreduce(&localMin, &globalMin, 1, MPI_DOUBLE_INT, MPI_MINLOC, MPI_COMM_WORLD);
+        if(globalMin.index>=0) gaugeDof=static_cast<unsigned>(globalMin.index);
+      }
 
-      localMin.value = minDistance;
-      localMin.index = minDof;
-
-      MPI_Allreduce(&localMin, &globalMin, 1, MPI_DOUBLE_INT, MPI_MINLOC, MPI_COMM_WORLD);
-
-      if (globalMin.index >= 0) {
-        const unsigned dof = static_cast<unsigned>(globalMin.index);
+      if (gaugeDof != noDof) {
+        const unsigned dof = gaugeDof;
 
         if (dof >= firstDof && dof < lastDof) {
           if ((*supportP1)(dof) > 0.5) {
@@ -421,7 +473,5 @@ void SetUnphysicalPressureDofs(MultiLevelSolution& mlSol, const std::string& CNa
     solP1Bdc->close();
     solP2Bdc->close();
 
-    delete supportP1;
-    delete supportP2;
   }
 }

@@ -17,7 +17,6 @@ struct DriverOptions {
   double maximumCoarseCellFraction = 0.25;
   // Zero disables this optional cap. It never disables event accounting.
   double maximumCumulativePhaseFraction = 0.;
-  bool alwaysReinitialize = false;
 };
 
 struct CleanupState {
@@ -31,11 +30,8 @@ struct CleanupEvent {
   unsigned phase = 0;
   std::size_t components = 0;
   double expectedRemoval = 0., actualRemoval = 0.;
-  std::array<double,2> reinitializationChange = {{0.,0.}};
   std::array<double,2> volume = {{0.,0.}}, cumulativeRemoval = {{0.,0.}};
   double amplitude = 0., maximumShiftOverH = 0., maximumGradientChange = 0.;
-  double maximumDistanceGradientError = 0.;
-  bool reinitialized = false;
   bool usedLinearFallback = false;
 };
 
@@ -58,15 +54,6 @@ inline std::size_t ActivePhaseCells(const Analysis& a) {
   for(const CellSummary& cell:a.cells)
     for(unsigned s=0;s<2;++s) if(cell.present[s]) ++count;
   return count;
-}
-
-inline bool SinglePurePhase(const Analysis& a) {
-  unsigned phases=0;
-  for(const CellSummary& cell:a.cells) {
-    if(detail::IsCut(cell.categoricalC)) return false;
-    phases |= cell.categoricalC>0.9 ? 1u : 2u;
-  }
-  return phases==1u || phases==2u;
 }
 
 inline double VolumeTolerance(double total, double removed) {
@@ -117,9 +104,8 @@ inline void CheckAllowances(const FEMReport& report, const Options& options,
 
 } // namespace driver_detail
 
-// Finalize the geometry BEFORE it is copied into the flow problem. The caller's
-// reinitializer must build markers from the currently edited Psi. This function
-// commits only its allowed local DOFs through CommitLocalPsiReinitialization.
+// Finalize the geometry BEFORE it is copied into the flow problem. Cleanup
+// accepts the direct Psi edit only; it never calls a reinitializer.
 // A failed multi-phase cleanup rolls back the entire call, including C and the
 // in-memory removal ledger. No arbitrary iteration/DOF/component-size cap is used.
 inline FinalizationReport FinalizeFEMGeometry(femus::MultiLevelSolution& sol,
@@ -127,8 +113,8 @@ inline FinalizationReport FinalizeFEMGeometry(femus::MultiLevelSolution& sol,
     const PsiOptions& psiOptions, const DriverOptions& driver,
     CleanupState& state, const VolumeRuleFunction& cutRule,
     const Projection& projection, const std::function<void()>& invalidate,
-    const std::function<void()>& reinitialize, const char* stage) {
-  if(!invalidate || !reinitialize ||
+    const char* stage) {
+  if(!invalidate ||
      !std::isfinite(driver.maximumCoarseCellFraction) || driver.maximumCoarseCellFraction<=0. ||
      !std::isfinite(driver.maximumCumulativePhaseFraction) ||
      driver.maximumCumulativePhaseFraction<0. || driver.maximumCumulativePhaseFraction>1.)
@@ -179,38 +165,16 @@ inline FinalizationReport FinalizeFEMGeometry(femus::MultiLevelSolution& sol,
          std::abs((editedVolume[0]+editedVolume[1])-total)>tolerance)
         throw std::runtime_error("Cleanup volume change does not match the selected component volume");
       if(event.actualRemoval<0.) event.actualRemoval=0.; // roundoff only, checked above
-      edit.needsReinitialization=edit.needsReinitialization || driver.alwaysReinitialize;
-      if(edit.needsReinitialization) {
-        if(driver_detail::SinglePurePhase(edited.analysis)) {
-          AcceptSinglePhaseWithoutReinitialization(sol,parameters.psiName,
-                                                   parameters.levelF,edit,psiOptions);
-        } else {
-          CommitLocalPsiReinitialization(sol,parameters.psiName,parameters.levelF,
-                                         edit,reinitialize,psiOptions);
-          event.reinitialized=true;
-        }
-      }
       ValidatePsiCleanup(sol,parameters.psiName,parameters.levelF,edit,psiOptions);
-      if(event.reinitialized) {
-        driver_detail::RefreshGeometry(sol,parameters,invalidate);
-        result.support=AnalyzeFEM(sol,parameters,options,cutRule,projection);
-      } else result.support=std::move(edited);
+      result.support=std::move(edited);
       if(driver_detail::ActivePhaseCells(result.support.analysis)>=previousActive)
         throw std::runtime_error("Cleanup failed to reduce the number of active phase cells");
       event.volume=result.support.globalPhaseVolume;
-      for(unsigned s=0;s<2;++s)
-        event.reinitializationChange[s]=event.volume[s]-editedVolume[s];
-      // Reinitialization commits only pure-cell editable DOFs; the retained
-      // interface polynomials are fixed, so it must not introduce volume drift.
-      if(std::abs(event.reinitializationChange[0])>tolerance ||
-         std::abs(event.reinitializationChange[1])>tolerance)
-        throw std::runtime_error("Local cleanup reinitialization changed retained phase volume");
       next.removedVolume[phase]+=event.actualRemoval;
       event.cumulativeRemoval=next.removedVolume;
       event.amplitude=edit.amplitude;
       event.maximumShiftOverH=edit.maximumShiftOverH;
       event.maximumGradientChange=edit.maximumRelativeGradientChange;
-      event.maximumDistanceGradientError=edit.maximumDistanceGradientError;
       event.usedLinearFallback=edit.usedLinearFallback;
       result.events.push_back(event);
     }
@@ -254,9 +218,10 @@ inline void InitializeCleanupLedger(const std::string& path, unsigned rank) {
     if(rank) return;
     std::ofstream out(path,std::ios::trunc);
     out<<"# Physical integration measure; the existing planar diagnostic is unchanged.\n"
-       <<"# step time phase components expected_removed actual_removed reinit_dV1 reinit_dV2 "
+       <<"# Cleanup ledger v2: direct Psi edits; no cleanup-triggered reinitialization.\n"
+       <<"# step time phase components expected_removed actual_removed "
        <<"V1 V2 cumulative_removed_1 cumulative_removed_2 amplitude max_shift_over_h "
-       <<"max_relative_gradient_change max_distance_gradient_error used_reinit linear_fallback\n";
+       <<"max_relative_gradient_change linear_fallback\n";
     out.flush();
     if(!out) throw std::runtime_error("Cannot initialize "+path);
   });
@@ -279,12 +244,10 @@ inline void AppendCleanupLedger(const std::string& path, unsigned rank,
     for(const CleanupEvent& event:rows)
       out<<step<<' '<<time<<' '<<event.phase<<' '<<event.components<<' '
          <<event.expectedRemoval<<' '<<event.actualRemoval<<' '
-         <<event.reinitializationChange[0]<<' '<<event.reinitializationChange[1]<<' '
          <<event.volume[0]<<' '<<event.volume[1]<<' '
          <<event.cumulativeRemoval[0]<<' '<<event.cumulativeRemoval[1]<<' '
          <<event.amplitude<<' '<<event.maximumShiftOverH<<' '
-         <<event.maximumGradientChange<<' '<<event.maximumDistanceGradientError<<' '
-         <<event.reinitialized<<' '<<event.usedLinearFallback<<'\n';
+         <<event.maximumGradientChange<<' '<<event.usedLinearFallback<<'\n';
     out.flush();
     if(!out) throw std::runtime_error("Cannot append "+path);
   });

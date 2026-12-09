@@ -70,21 +70,16 @@ struct PhaseCleanupRuntimeOptions {
   double maxCellVolumeFraction = 0.25;
   // Zero disables the optional cumulative cap; every deletion is still logged.
   double maxTotalFraction = 0.;
-  bool alwaysReinitialize = false;
 };
 PhaseCleanupRuntimeOptions phaseCleanupOptions;
 
 bool ParsePhaseCleanupOption(int argc, char** argv, int& i) {
   const std::string key = argv[i];
   if(key.compare(0,16,"--phase-cleanup-") != 0) return false;
+  if(key == "--phase-cleanup-reinit")
+    throw std::invalid_argument("--phase-cleanup-reinit has been removed: cleanup never reinitializes Psi. Remove this option; normal scheduled reinitialization is unchanged.");
   if(i+1 >= argc) throw std::invalid_argument("Missing value for " + key);
   const std::string value = argv[++i];
-  if(key == "--phase-cleanup-reinit") {
-    if(value != "auto" && value != "always")
-      throw std::invalid_argument("--phase-cleanup-reinit must be auto or always");
-    phaseCleanupOptions.alwaysReinitialize = value == "always";
-    return true;
-  }
   if(key == "--phase-cleanup-max-gp-distance") {
     if(value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
       throw std::invalid_argument("--phase-cleanup-max-gp-distance requires an unsigned integer");
@@ -293,7 +288,7 @@ int main(int argc, char **argv) {
         << "  --phase-cleanup-max-volume V (default 0: use coarse-cell fraction below)\n"
         << "  --phase-cleanup-max-cell-fraction F (default 0.25, per-component physical volume allowance)\n"
         << "  --phase-cleanup-max-total-fraction F (default 0: report cumulative loss without a hard cap)\n"
-        << "  --phase-cleanup-reinit auto|always (default auto, preserves retained interface DOFs)\n";
+        << "  cleanup never triggers reinitialization; normal scheduled reinitialization is unchanged.\n";
       if(option == "--psi-amr-correction") {
         if(i+1 >= argc) throw std::invalid_argument("Missing --psi-amr-correction value.");
         const std::string value = argv[++i];
@@ -704,7 +699,7 @@ int main(int argc, char **argv) {
 
       // This is the single finalization path for initialization and transported
       // geometry. Accepted Psi and its rebuilt C are used by the next NS solve.
-      auto FinalizePhaseGeometry = [&](MultiLevelSolution& sol, BBoxToIel& currentBbox,
+      auto FinalizePhaseGeometry = [&](MultiLevelSolution& sol,
           unsigned step, double geometryTime, double flowDt) {
         if(!permanentPhaseCleanup) {
           InvalidatePhaseGeometryCaches();
@@ -723,40 +718,20 @@ int main(int argc, char **argv) {
         unsupported_phase_cleanup::DriverOptions driver;
         driver.maximumCoarseCellFraction=phaseCleanupOptions.maxCellVolumeFraction;
         driver.maximumCumulativePhaseFraction=phaseCleanupOptions.maxTotalFraction;
-        driver.alwaysReinitialize=phaseCleanupOptions.alwaysReinitialize;
         unsupported_phase_cleanup::PsiOptions psiCleanupOptions;
         psiCleanupOptions.referenceLength=hC;
         const auto volumeRule = [&](Mesh& mesh,unsigned geometry,const std::vector<double>& values,
                                     const std::vector<std::vector<double>>& coordinates) {
           return CleanupVolumeRule(mesh,geometry,values,coordinates,axisymmetric!=0);
         };
-        const auto reinitializeEditedField = [&]() {
-          LevelSetMarkersCurved::Options markerOptions;
-          const bool closest = reinitOptions.method==enriched_reinit::ReinitMethod::ClosestPoint;
-          if(closest && reinitOptions.closestPointMarkerDensity>1) {
-            markerOptions.spacing/=reinitOptions.closestPointMarkerDensity;
-            markerOptions.maxDepth+=reinitOptions.closestPointMarkerDensity==2 ? 1u : 2u;
-          }
-          LevelSetMarkersCurved editedMarkers(psiName,dim,markerOptions);
-          std::vector<MyVector<double>> points;
-          MyVector<int> parentElements;
-          std::vector<std::vector<double>> noInflow(dim);
-          editedMarkers.GetCutElementPoints(sol,points,parentElements,noInflow);
-          const unsigned long long local=points.empty() ? 0u : points[0].end()-points[0].begin();
-          unsigned long long total=0;
-          MPI_Allreduce(&local,&total,1,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
-          if(!total) throw std::runtime_error("Cleanup reinitialization found no markers for a nonempty interface");
-          enriched_reinit::Reinitialize(sol,psiName,m,points,currentBbox,reinitOptions,
-              axisymmetric!=0,axisCoordinate,x_min,x_max,closest ? &parentElements : nullptr);
-        };
         const auto report=unsupported_phase_cleanup::FinalizeFEMGeometry(sol,parameters,
             phaseCleanupOptions.support,psiCleanupOptions,driver,
-            cleanupState,volumeRule,PMatrix,InvalidatePhaseGeometryCaches,reinitializeEditedField,
+              cleanupState,volumeRule,PMatrix,InvalidatePhaseGeometryCaches,
             step==0 ? "INITIAL_GEOMETRY" : "TRANSPORTED_GEOMETRY");
         unsupported_phase_cleanup::AppendCleanupLedger(cleanupLedgerFile,iproc,step,
                                                        geometryTime,report,cleanupState);
       };
-      FinalizePhaseGeometry(*mlsol0,bbox0,0,0.,0.5*dt);
+      FinalizePhaseGeometry(*mlsol0,0,0.,0.5*dt);
 
       ProlongVelocityAndPressureToFineLevel(*mlsol0, vName, pName, levelC);
       LevelSetDiagnostics diagnostics = ComputeLevelSetDiagnostics(*mlsol0, psiName, vName, simulation, cfg, symmetric, axisymmetric, axisCoordinate, symmetryCoordinates);
@@ -1305,7 +1280,7 @@ int main(int argc, char **argv) {
         }
         EnforceRK4VelocityBoundary(*mlsol1,vName,levelC,x_min,x_max);
 
-        FinalizePhaseGeometry(*mlsol1,targetBbox,t,time,dt);
+        FinalizePhaseGeometry(*mlsol1,t,time,dt);
 
         ProlongVelocityAndPressureToFineLevel(*mlsol1, vName, pName, levelC);
         LevelSetDiagnostics diagnostics = ComputeLevelSetDiagnostics(*mlsol1, psiName, vName, simulation, cfg, symmetric, axisymmetric, axisCoordinate, symmetryCoordinates);

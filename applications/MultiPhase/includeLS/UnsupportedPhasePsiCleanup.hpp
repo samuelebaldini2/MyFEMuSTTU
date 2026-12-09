@@ -11,10 +11,10 @@
 #include "utils/TwoPhaseCutDetection.hpp"
 #include <algorithm>
 #include <cmath>
-#include <functional>
 #include <iomanip>
 #include <limits>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -33,15 +33,11 @@ struct PsiOptions {
   double maximumAmplitudeOverH = 64.;
   double maximumShiftOverH = 8.;
   double maximumRelativeGradientChange = 8.;
-  // Used only after redistancing, for ex46's signed-distance representation.
-  // This loose sampled guard admits constant far fields and medial axes.
-  double maximumDistanceGradientError = 1.;
   double conformityRelativeTolerance = 1.e-11;
 };
 
 struct PsiResult {
   bool changed = false;
-  bool needsReinitialization = false;
   bool pendingOppositePhase = false;
   bool usedLinearFallback = false;
   unsigned processedPhase = 0; // 1 removes Psi>0; 2 removes Psi<0.
@@ -51,10 +47,8 @@ struct PsiResult {
   double amplitude = 0.;
   double maximumShiftOverH = 0.;
   double maximumRelativeGradientChange = 0.;
-  double maximumDistanceGradientError = 0.;
   // Global DOF indices owned by this rank.  Master dependencies are protected.
   std::vector<unsigned> protectedOwnedDofs;
-  std::vector<unsigned> editableIndependentDofs;
   // Element vectors use e - mesh._elementOffset[rank].
   std::vector<unsigned char> removedLocalElements;
   std::vector<unsigned char> protectedLocalElements;
@@ -166,12 +160,15 @@ inline bool geometryValid(Mesh& mesh, const NumericVector& field,
   return enriched_reinit::ReinitAllValid(valid ? 1 : 0);
 }
 
-inline void profile(Mesh& mesh, NumericVector& field, PsiResult& result,
-                      const PsiOptions& options, bool afterReinitialization=false) {
+// An accepted edit must satisfy these existing profile guards on its own.
+// They do not establish an exact signed-distance field and never request
+// an additional cleanup-triggered reconstruction.
+inline bool profile(Mesh& mesh, NumericVector& field, PsiResult& result,
+                      const PsiOptions& options) {
   const unsigned dim=mesh.GetDimension();
   const unsigned first=mesh._elementOffset[mesh.processor_id()];
   const unsigned last=mesh._elementOffset[mesh.processor_id()+1];
-  double localShift=0., localGradient=0., localDistanceError=0.;
+  double localShift=0., localGradient=0.;
   bool valid=true;
   result.affectedLocalElements.assign(last-first,0);
   try {
@@ -212,7 +209,6 @@ inline void profile(Mesh& mesh, NumericVector& field, PsiResult& result,
         q::require(std::isfinite(oldNorm) && std::isfinite(differenceNorm) && std::isfinite(newNorm),
                     "Nonfinite Psi cleanup gradient norm");
         localGradient=std::max(localGradient,std::sqrt(differenceNorm)/std::max(1.,std::sqrt(oldNorm)));
-        localDistanceError=std::max(localDistanceError,std::abs(std::sqrt(newNorm)-1.));
       }
       q::require(measure>0. && std::isfinite(measure),"Invalid cell volume in Psi cleanup");
       q::require(std::isfinite(maximumChange),"Nonfinite Psi cleanup profile change");
@@ -223,13 +219,8 @@ inline void profile(Mesh& mesh, NumericVector& field, PsiResult& result,
   q::collectiveRequire(valid,"Psi cleanup profile evaluation failed");
   result.maximumShiftOverH=q::globalMax(localShift);
   result.maximumRelativeGradientChange=q::globalMax(localGradient);
-  result.maximumDistanceGradientError=q::globalMax(localDistanceError);
-  result.needsReinitialization=
-      (!afterReinitialization && result.usedLinearFallback) ||
-      result.maximumShiftOverH>options.maximumShiftOverH ||
-      (afterReinitialization ?
-       result.maximumDistanceGradientError>options.maximumDistanceGradientError :
-       result.maximumRelativeGradientChange>options.maximumRelativeGradientChange);
+  return result.maximumShiftOverH<=options.maximumShiftOverH &&
+         result.maximumRelativeGradientChange<=options.maximumRelativeGradientChange;
 }
 
 template<unsigned Dim>
@@ -248,7 +239,6 @@ inline PsiResult cleanup(MultiLevelSolution& sol, const std::string& name,
       std::isfinite(options.maximumAmplitudeOverH) && options.maximumAmplitudeOverH>0. &&
       std::isfinite(options.maximumShiftOverH) && options.maximumShiftOverH>0. &&
       std::isfinite(options.maximumRelativeGradientChange) && options.maximumRelativeGradientChange>0. &&
-      std::isfinite(options.maximumDistanceGradientError) && options.maximumDistanceGradientError>0. &&
       std::isfinite(options.conformityRelativeTolerance) && options.conformityRelativeTolerance>0.;
   unsigned long long counts[2]={0,0}, totals[2]={0,0};
   for(unsigned e=first;e<last;++e) {
@@ -407,8 +397,6 @@ inline PsiResult cleanup(MultiLevelSolution& sol, const std::string& name,
   q::collectiveRequire(constraints2.defect(*eta)<1.e-11,"Squared Q1 cleanup mask violates Q2 AMR constraints");
   q::collectiveRequire(constraints2.defect(*linearEta)<1.e-11,"Linear Q1 cleanup mask violates Q2 AMR constraints");
   linearNonnegative=enriched_reinit::ReinitAllValid(linearNonnegative ? 1 : 0);
-  std::vector<unsigned char> slave(l2.last-l2.first,0);
-  for(PetscInt id:constraints2.slaves) slave[static_cast<unsigned>(id)-l2.first]=1;
   valid=true;
   for(unsigned e=first;e<last;++e) if(result.removedLocalElements[e-first]) {
     bool movable=false;
@@ -431,15 +419,17 @@ inline PsiResult cleanup(MultiLevelSolution& sol, const std::string& name,
   double amplitude=initialAmplitude;
   q::collectiveRequire(std::isfinite(limit) && limit>0. && std::isfinite(amplitude) && amplitude>0.,
                        "Invalid Psi cleanup amplitude scale");
-  bool accepted=false;
+  bool accepted=false, geometryCertified=false;
   try {
     // If a fixed negative vertex is extremely close to zero, a squared mask
     // can require a huge amplitude because it also preserves the derivative
     // there.  A linear mask preserves the value, can remove the phase with a
-    // bounded amplitude, and always requests the existing local redistancing.
+    // bounded amplitude, and is accepted only if it independently satisfies
+    // the same geometry and profile checks. No reconstruction follows.
     for(unsigned maskChoice=0;maskChoice<(linearNonnegative ? 2U : 1U) && !accepted;++maskChoice) {
       NumericVector& correction=maskChoice==0 ? *eta : *linearEta;
       amplitude=initialAmplitude;
+      bool profileCapTried=false;
       while(true) {
         ++result.amplitudeTrials;
         bool finite=true;
@@ -452,24 +442,50 @@ inline PsiResult cleanup(MultiLevelSolution& sol, const std::string& name,
         q::collectiveRequire(finite,"Nonfinite Psi cleanup trial");
         enforceConstraints(psi,constraints2,result,options);
         if(geometryValid(mesh,psi,result,options)) {
-          accepted=true;
-          result.usedLinearFallback=maskChoice!=0;
-          for(unsigned id=l2.first;id<l2.last;++id)
-            if(correction(id)>0. && !slave[id-l2.first]) result.editableIndependentDofs.push_back(id);
+          geometryCertified=true;
+          accepted=profile(mesh,psi,result,options);
+          if(accepted) { result.usedLinearFallback=maskChoice!=0; break; }
+          // Doubling may jump past an admissible amplitude. These metrics
+          // scale with amplitude for a fixed mask; retry their existing cap
+          // once, then recertify the actual rounded field and constraints.
+          if(!profileCapTried) {
+            double ratio=1.;
+            if(result.maximumShiftOverH>options.maximumShiftOverH)
+              ratio=std::min(ratio,options.maximumShiftOverH/result.maximumShiftOverH);
+            if(result.maximumRelativeGradientChange>options.maximumRelativeGradientChange)
+              ratio=std::min(ratio,options.maximumRelativeGradientChange/result.maximumRelativeGradientChange);
+            const double smaller=amplitude*ratio*(1.-256.*std::numeric_limits<double>::epsilon());
+            if(smaller>0. && smaller<amplitude) {
+              amplitude=smaller; profileCapTried=true; continue;
+            }
+          }
+          // Larger amplitudes cannot improve this mask's shift/gradient
+          // profile. Try the linear mask if the squared edit is too steep.
           break;
         }
+        if(profileCapTried) break;
         if(amplitude>=limit) break;
         amplitude=std::min(limit,2.*amplitude);
       }
     }
-    q::collectiveRequire(accepted,
-        "Psi cleanup could not certify phase removal within the configured amplitude/mesh-size bound; original Psi restored");
+    if(!accepted) {
+      std::ostringstream message;
+      message<<std::setprecision(17);
+      if(geometryCertified)
+        message<<"Psi cleanup could not satisfy its profile limits without reinitialization: "
+            <<"max_shift_over_h="<<result.maximumShiftOverH
+            <<" (limit="<<options.maximumShiftOverH<<"), max_relative_gradient_change="
+            <<result.maximumRelativeGradientChange
+            <<" (limit="<<options.maximumRelativeGradientChange<<"); original Psi restored";
+      else message<<"Psi cleanup could not certify phase removal within the configured "
+          <<"amplitude/mesh-size bound; original Psi restored";
+      q::collectiveRequire(false,message.str().c_str());
+    }
     result.amplitude=amplitude;
     result.changed=true;
     unsigned long long localChanged=0;
     for(unsigned id=l2.first;id<l2.last;++id) if(psi(id)!=(*result.beforeEdit)(id)) ++localChanged;
     result.changedDofs=q::globalSum(localChanged);
-    profile(mesh,psi,result,options);
   } catch(...) {
     psi=*result.beforeEdit; psi.close(); throw;
   }
@@ -481,8 +497,7 @@ inline PsiResult cleanup(MultiLevelSolution& sol, const std::string& name,
         <<", amplitude="<<result.amplitude<<", trials="<<result.amplitudeTrials
         <<", max_shift_over_h="<<result.maximumShiftOverH
         <<", max_relative_gradient_change="<<result.maximumRelativeGradientChange
-        <<", linear_fallback="<<result.usedLinearFallback
-        <<", local_reinit_needed="<<result.needsReinitialization<<std::endl;
+        <<", linear_fallback="<<result.usedLinearFallback<<std::endl;
     std::cout.flags(flags); std::cout.precision(precision);
   }
   return result;
@@ -508,60 +523,4 @@ inline void ValidatePsiCleanup(MultiLevelSolution& sol, const std::string& psiNa
                        "Final Psi cleanup geometry or protected DOF check failed");
 }
 
-// Distance to an empty interface is undefined.  A globally certified uniform
-// phase needs no immediate redistancing; preserve the accepted finite field.
-inline void AcceptSinglePhaseWithoutReinitialization(MultiLevelSolution& sol,
-    const std::string& psiName, unsigned level, PsiResult& result,
-    const PsiOptions& options=PsiOptions()) {
-  if(!result.changed) return;
-  Mesh& mesh=*sol.GetMultilevelMesh()->GetLevel(level);
-  NumericVector& field=*sol.GetLevel(level)->_Sol[sol.GetIndex(psiName.c_str())];
-  const unsigned first=mesh._elementOffset[mesh.processor_id()];
-  const unsigned last=mesh._elementOffset[mesh.processor_id()+1];
-  const int background=result.processedPhase==1 ? -1 : 1;
-  bool pure=true;
-  try {
-    for(unsigned e=first;e<last;++e)
-      pure=pure && detail::precisePhase(mesh,e,field,options.certificationDepth)==background;
-  } catch(const std::exception&) { pure=false; }
-  q::collectiveRequire(pure,"Cannot skip Psi redistancing: a global uniform remaining phase was not certified");
-  ValidatePsiCleanup(sol,psiName,level,result,options);
-  result.needsReinitialization=false;
-}
-
-// The callback may use the existing global reinitializer.  Only values of the
-// editable independent DOFs are committed; all other values are restored, then
-// native constraints are applied and every affected cell is certified again.
-// Failure restores the accepted pre-reinitialization cleanup field.
-inline void CommitLocalPsiReinitialization(MultiLevelSolution& sol,
-    const std::string& psiName, unsigned level, PsiResult& result,
-    const std::function<void()>& reinitialize, const PsiOptions& options=PsiOptions()) {
-  if(!result.changed || !result.needsReinitialization) return;
-  q::collectiveRequire(static_cast<bool>(reinitialize),"Psi cleanup requires a local reinitialization callback");
-  Mesh& mesh=*sol.GetMultilevelMesh()->GetLevel(level);
-  NumericVector& field=*sol.GetLevel(level)->_Sol[sol.GetIndex(psiName.c_str())];
-  auto edited=detail::copyField(field);
-  try {
-    reinitialize();
-    std::vector<double> replacement(result.editableIndependentDofs.size());
-    bool finite=true;
-    for(unsigned j=0;j<replacement.size();++j) {
-      replacement[j]=field(result.editableIndependentDofs[j]);
-      finite=finite && std::isfinite(replacement[j]);
-    }
-    q::collectiveRequire(finite,"Nonfinite local Psi reinitialization result");
-    field=*edited;
-    for(unsigned j=0;j<replacement.size();++j) field.set(result.editableIndependentDofs[j],replacement[j]);
-    field.close();
-    const q::Layout layout(mesh,2);
-    const q::Constraints constraints(layout);
-    detail::enforceConstraints(field,constraints,result,options);
-    ValidatePsiCleanup(sol,psiName,level,result,options);
-    detail::profile(mesh,field,result,options,true);
-    q::collectiveRequire(!result.needsReinitialization,
-                         "Local Psi reinitialization failed the configured profile-quality limits");
-  } catch(...) {
-    field=*edited; field.close(); throw;
-  }
-}
 } // namespace unsupported_phase_cleanup

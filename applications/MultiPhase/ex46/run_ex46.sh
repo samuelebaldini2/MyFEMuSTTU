@@ -41,7 +41,6 @@ PHASE_CLEANUP_MEAN_MIN="${PHASE_CLEANUP_MEAN_MIN:-1e-8}"
 PHASE_CLEANUP_MAX_VOLUME="${PHASE_CLEANUP_MAX_VOLUME:-0}"
 PHASE_CLEANUP_MAX_CELL_FRACTION="${PHASE_CLEANUP_MAX_CELL_FRACTION:-0.25}"
 PHASE_CLEANUP_MAX_TOTAL_FRACTION="${PHASE_CLEANUP_MAX_TOTAL_FRACTION:-0}"
-PHASE_CLEANUP_REINIT="${PHASE_CLEANUP_REINIT:-auto}"
 CUT_DETECTION="${CUT_DETECTION:-precise}"
 
 # ------------------------------------------------------------
@@ -346,7 +345,6 @@ for uniform_levels in "${UNIFORM_LEVELS[@]}"; do
       echo "Cleanup root theta : ${PHASE_CLEANUP_ROOT_THETA}"
       echo "Cleanup GP distance: ${PHASE_CLEANUP_MAX_GP_DISTANCE}"
       echo "Cleanup mean bound : ${PHASE_CLEANUP_MEAN_MIN}"
-      echo "Cleanup reinit     : ${PHASE_CLEANUP_REINIT}"
       echo "Psi AMR correction    : ${PSI_AMR_CORRECTION:-on}"
       echo "============================================================"
       echo
@@ -367,7 +365,6 @@ for uniform_levels in "${UNIFORM_LEVELS[@]}"; do
         --phase-cleanup-max-volume "${PHASE_CLEANUP_MAX_VOLUME}" \
         --phase-cleanup-max-cell-fraction "${PHASE_CLEANUP_MAX_CELL_FRACTION}" \
         --phase-cleanup-max-total-fraction "${PHASE_CLEANUP_MAX_TOTAL_FRACTION}" \
-        --phase-cleanup-reinit "${PHASE_CLEANUP_REINIT}" \
         --cutfem-integration "${CUTFEM_INTEGRATION}" \
         --surface-moment-order "${SURFACE_MOMENT_ORDER}" \
         --surface-weights "${SURFACE_WEIGHTS}" \

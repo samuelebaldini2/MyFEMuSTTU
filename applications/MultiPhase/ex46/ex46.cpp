@@ -59,6 +59,8 @@ bool printdb = false;
 #include "../includeLS/UnsupportedPhaseCleanup.hpp"
 #include "../includeLS/UnsupportedPhasePsiCleanup.hpp"
 #include "../includeLS/UnsupportedPhaseCleanupDriver.hpp"
+#include "../includeLS/RestartCheckpoint.hpp"
+#include "Ex46RestartState.hpp"
 
 enum class UnsupportedPressureTreatment { Cleanup, MeanFree, Reclassify, Off };
 UnsupportedPressureTreatment unsupportedPressureTreatment = UnsupportedPressureTreatment::Cleanup;
@@ -72,6 +74,88 @@ struct PhaseCleanupRuntimeOptions {
   double maxTotalFraction = 0.;
 };
 PhaseCleanupRuntimeOptions phaseCleanupOptions;
+
+// Effective numerical settings, independent of output paths, stop requests,
+// command-line ordering and MPI partition numbering.
+ex46_restart::Metadata RestartConfiguration(const SimulationArgs& args,
+    const SimulationConfig& config,const enriched_reinit::ReinitOptions& reinit,
+    bool psiCorrection,unsigned steps,unsigned printInterval,unsigned reinitInterval,
+    unsigned coarseLevel,unsigned fineLevel) {
+  ex46_restart::Metadata result;
+  result.grid.dimension=args.dim;result.grid.levelC=coarseLevel;
+  result.grid.levelF=fineLevel;result.grid.uniformLevels=args.uniformLevels;
+  for(unsigned d=0;d<3;++d) {
+    result.grid.baseCells[d]=d<args.dim ? config.n.at(d) : 1u;
+    result.grid.minimum[d]=d<args.dim ? config.x_min.at(d) : 0.;
+    result.grid.maximum[d]=d<args.dim ? config.x_max.at(d) : 1.;
+  }
+  const auto integer=[&](const std::string& key,std::uint64_t value) {
+    result.attributes["config."+key]=ex46_restart::FormatUnsigned(value);
+  };
+  const auto real=[&](const std::string& key,double value) {
+    if(!std::isfinite(value))throw std::runtime_error("Nonfinite restart configuration: "+key);
+    result.attributes["config."+key]=ex46_restart::EncodeDouble(value);
+  };
+  result.attributes["config.application"]="ex46-native-restart-v1";
+  result.attributes["config.finite_elements"]="Psi-Q2_velocity-Q2_pressure-Q1x2";
+  integer("simulation",static_cast<unsigned>(args.simulation));
+  integer("symmetric",args.symmetric);integer("axisymmetric",args.axisymmetric);
+  integer("nsteps",steps);integer("print_interval",printInterval);integer("reinit_interval",reinitInterval);
+  real("period",config.period);real("dt",config.period/steps);
+  integer("level_offset_psi",args.levelOffsetPsi);
+  integer("psi_amr_correction",psiCorrection);integer("metis_level_partitioning",1u);
+  integer("cut_integration",static_cast<unsigned>(args.cutFemIntegration));
+  integer("cut_detection",static_cast<unsigned>(TwoPhaseCutDetection()));
+  integer("surface_moment_order",surfaceMomentOrder);integer("surface_weight_count",surfaceWeightCount);
+  integer("quadrature.regular2D",surfaceQuadratureRules.regular2D);
+  integer("quadrature.tangent2D",surfaceQuadratureRules.tangent2D);
+  integer("quadrature.regular3D",surfaceQuadratureRules.regular3D);
+  integer("quadrature.tangent3D",surfaceQuadratureRules.tangent3D);
+  integer("quadrature.endpoint_panels2D",surfaceQuadratureRules.initialEndpointPanels2D);
+  integer("pressure_treatment",static_cast<unsigned>(unsupportedPressureTreatment));
+  real("pressure_gamma",unsupportedPressureGamma);
+  real("cleanup.support_min",phaseCleanupOptions.support.minimumSupport);
+  real("cleanup.tolerance",phaseCleanupOptions.support.relativeTolerance);
+  real("cleanup.max_volume",phaseCleanupOptions.support.maxComponentVolume);
+  real("cleanup.max_cell_fraction",phaseCleanupOptions.maxCellVolumeFraction);
+  real("cleanup.max_total_fraction",phaseCleanupOptions.maxTotalFraction);
+  integer("reinit.method",static_cast<unsigned>(reinit.method));
+  integer("reinit.marker_density",reinit.closestPointMarkerDensity);
+  real("reinit.alpha",reinit.alpha);real("reinit.beta",reinit.beta);
+  real("reinit.interface_weight",reinit.interfaceWeight);real("reinit.band_width",reinit.bandWidth);
+  real("mollifier.eps",0.25);integer("mollifier.type",0u);
+  real("rho1",config.properties.rho1);real("rho2",config.properties.rho2);
+  real("mu1",config.properties.mu1);real("mu2",config.properties.mu2);
+  real("sigma",config.properties.sigma);real("gravity",config.properties.gravity);
+  integer("boundary.dimension",config.boundary.min.size());
+  for(unsigned d=0;d<config.boundary.min.size();++d) {
+    const std::string index=std::to_string(d);
+    integer("boundary.min.type."+index,static_cast<unsigned>(config.boundary.min[d].type));
+    integer("boundary.max.type."+index,static_cast<unsigned>(config.boundary.max.at(d).type));
+    real("boundary.min.value."+index,config.boundary.min[d].value);
+    real("boundary.max.value."+index,config.boundary.max.at(d).value);
+  }
+  integer("psi.type",static_cast<unsigned>(config.psi.type));
+  real("psi.radius",config.psi.radius);real("psi.amplitude",config.psi.amplitude);
+  real("psi.wave_number",config.psi.waveNumber);real("psi.dam_width",config.psi.damWidth);
+  real("psi.dam_height",config.psi.damHeight);real("psi.free_surface",config.psi.freeSurfaceHeight);
+  real("psi.bond_number",config.psi.bondNumber);integer("psi.bursting_points",config.psi.burstingPointLess);
+  real("psi.bursting_outer_radius",config.psi.burstingOuterRadius);real("psi.inversion_size",config.psi.phaseInversionSize);
+  integer("psi.center_count",config.psi.center.size());
+  for(unsigned d=0;d<config.psi.center.size();++d)real("psi.center."+std::to_string(d),config.psi.center[d]);
+  integer("psi.bubble_count",config.psi.bubbleCenters.size());
+  integer("psi.radius_count",config.psi.bubbleRadii.size());
+  for(unsigned b=0;b<config.psi.bubbleCenters.size();++b) {
+    const std::string key="psi.bubble."+std::to_string(b);
+    integer(key+".dimension",config.psi.bubbleCenters[b].size());
+    for(unsigned d=0;d<config.psi.bubbleCenters[b].size();++d)
+      real(key+".center."+std::to_string(d),config.psi.bubbleCenters[b][d]);
+  }
+  for(unsigned b=0;b<config.psi.bubbleRadii.size();++b)
+    real("psi.bubble_radius."+std::to_string(b),config.psi.bubbleRadii[b]);
+  ex46_restart::ValidateGrid(result.grid);
+  return result;
+}
 
 bool ParsePhaseCleanupOption(int argc, char** argv, int& i) {
   const std::string key = argv[i];
@@ -245,10 +329,12 @@ int main(int argc, char **argv) {
   SimulationArgs args;
   bool psiAmrCorrection = true;
   enriched_reinit::ReinitOptions reinitOptions;
+  ex46_restart::RuntimeOptions restartOptions;
   TwoPhaseCutDetection() = CutFemLevelSetData::Detection::Precise;
 
   try {
     for(int i = 1; i < argc; ++i) {
+      if(ex46_restart::ParseRuntimeOption(argc,argv,i,restartOptions))continue;
       if(enriched_reinit::ParseReinitOption(argc, argv, i, reinitOptions)) continue;
       if(ParsePhaseCleanupOption(argc, argv, i)) continue;
       const std::string option = argv[i];
@@ -272,6 +358,10 @@ int main(int argc, char **argv) {
         continue;
       }
       if(option == "--help" || option == "-h") std::cout
+        << "  --checkpoint-dir DIR (default checkpoints; each run gets a unique subdirectory)\n"
+        << "  --checkpoint-every N (default print interval; 0 disables checkpoint writing)\n"
+        << "  --restart DIR (completed checkpoint directory containing manifest.chk)\n"
+        << "  --stop-after-step N (absolute completed step; preserve original --nsteps/dt)\n"
         << "  --unsupported-pressure-treatment cleanup|mean-free|reclassify|off (default cleanup)\n"
         << "  --unsupported-pressure-gamma G (default 0.01, positive)\n"
         << "  cleanup edits finest Psi; mean-free/off retain it. --level-offset-psi only affects legacy reclassify.\n"
@@ -312,6 +402,15 @@ int main(int argc, char **argv) {
     }
     surfaceQuadratureRules = FELevelSetMoments::OuterQuadratureRules::ParseArguments(argc,argv);
     args = ParseSimulationArgs(argc,argv,CutFemIntegration::Quadratic);
+    if(args.uniformLevels==0u || args.adaptiveLevels.empty() || args.nSteps.empty())
+      throw std::invalid_argument("Restartable runs require uniform-levels >= 1 and nonempty adaptive-levels/nsteps lists");
+    if(!restartOptions.restartFrom.empty() && (args.adaptiveLevels.size()!=1u || args.nSteps.size()!=1u))
+      throw std::invalid_argument("--restart requires one adaptive-levels value and one original nsteps value");
+    for(unsigned steps:args.nSteps) {
+      if(steps==std::numeric_limits<unsigned>::max())throw std::invalid_argument("nsteps leaves no representable terminal iteration");
+      if(restartOptions.stopSet && restartOptions.stopAfter>steps)
+        throw std::invalid_argument("--stop-after-step must be <= the original --nsteps value");
+    }
     unsupported_phase_cleanup::detail::ValidateOptions(phaseCleanupOptions.support);
     if(!std::isfinite(phaseCleanupOptions.maxCellVolumeFraction) ||
        phaseCleanupOptions.maxCellVolumeFraction <= 0. ||
@@ -336,6 +435,7 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  try {
   const unsigned numberOfUniformLevels = args.uniformLevels;
   const std::vector<unsigned>& adaptiveLevelsList = args.adaptiveLevels;
   const std::vector<unsigned>& nStepsList = args.nSteps;
@@ -537,6 +637,20 @@ int main(int argc, char **argv) {
 
     for (const unsigned nSteps : nStepsList) {
 
+      const bool restarting=!restartOptions.restartFrom.empty();
+      ex46_restart::Metadata savedCheckpoint;
+      ex46_restart::AppState restoredState;
+      unsupported_phase_cleanup::CleanupState cleanupState;
+      BurstingBubbleState bbState;
+      if(restarting) {
+        savedCheckpoint=ex46_restart::ReadCheckpoint(restartOptions.restartFrom);
+        restoredState=ex46_restart::RestoreApplicationState(savedCheckpoint,cleanupState,bbState);
+        if(restoredState.completedStep>nSteps ||
+           (restartOptions.stopSet && restartOptions.stopAfter<restoredState.completedStep))
+          throw std::runtime_error("Restart step lies outside the requested original nsteps/stop-after-step range");
+      }
+      const unsigned completedStep=restarting ? restoredState.completedStep : 0u;
+
       MultiLevelMesh mlMsh0;
       if(enableMetisLevelPartitioning) mlMsh0.EnableMetisLevelSelectivePartitioning(levelC, levelF);
       std::string meshName = (requestedDim == 2) ? "./input/unstructured_PC_coarse.neu" : "./input/unstructured_cube_hex27.neu";
@@ -566,6 +680,34 @@ int main(int argc, char **argv) {
 
       const unsigned nPrint = std::max(1u, nSteps / args.nPrint);
       const unsigned nReinit = std::max(1u, nSteps / args.nReinit);
+      const ex46_restart::Metadata restartConfiguration=RestartConfiguration(args,cfg,reinitOptions,
+          psiAmrCorrection,nSteps,nPrint,nReinit,levelC,levelF);
+      if(restarting) {
+        ex46_restart::CheckConfiguration(restartConfiguration,savedCheckpoint);
+        if(ex46_restart::DoubleBits(restoredState.dt)!=ex46_restart::DoubleBits(dt) ||
+           restoredState.nPrint!=nPrint || restoredState.nReinit!=nReinit)
+          throw std::runtime_error("Checkpoint timing disagrees with its configuration; preserve original nsteps and schedules");
+        if(permanentPhaseCleanup && !cleanupState.initialized)
+          throw std::runtime_error("Cleanup checkpoint is missing its initialized volume accounting");
+      }
+      const unsigned checkpointEvery=restartOptions.everySet ? restartOptions.every : nPrint;
+      std::string checkpointRun;
+      if(checkpointEvery || restarting) {
+        const std::string prefix="ex46_s"+std::to_string(static_cast<unsigned>(simulation))+
+            "_D"+std::to_string(requestedDim)+"_LC"+std::to_string(levelC)+
+            "_LF"+std::to_string(levelF)+"_N"+std::to_string(nSteps);
+        checkpointRun=ex46_restart::CreateRunDirectory(restartOptions.checkpointDirectory,prefix);
+        if(iproc==0)std::cout<<"CHECKPOINT run directory: "<<checkpointRun<<std::endl;
+      }
+      const std::string outputSegment=restarting ? checkpointRun+"/" : "";
+      const std::string diagnosticDirectory=outputSegment+"levelsetdiagnostic";
+      unsupported_phase_cleanup::fem_detail::LocalStage("restart diagnostic directory",[&](){
+        if(iproc==0 && mkdir(diagnosticDirectory.c_str(),0755)!=0 && errno!=EEXIST)
+          throw std::runtime_error("Cannot create "+diagnosticDirectory);
+      });
+      if(restarting && iproc==0)std::cout<<"RESTART: loaded "<<restartOptions.restartFrom
+          <<", completed_step="<<completedStep<<", next_step="<<completedStep+1u
+          <<", dt="<<std::setprecision(17)<<dt<<", output_segment="<<outputSegment<<std::endl;
 
       mlMsh0.RefineMesh(numberOfUniformLevels, numberOfUniformLevels, nullptr);
 
@@ -602,8 +744,9 @@ int main(int argc, char **argv) {
 
       Psi psi(cfg.psi);
 
-      // Iteratively flag and create new AMR levels
-      for (unsigned k = 0; k < numberOfSelectiveLevels; ++k) {
+      // Replay the saved tree; loading never re-adapts the mesh from Psi.
+      if(restarting) ex46_restart::RestoreHierarchy(mlMsh0,savedCheckpoint,restartOptions.restartFrom);
+      else for (unsigned k = 0; k < numberOfSelectiveLevels; ++k) {
         FlagFinestMeshLevel(mlMsh0, psi);
         mlMsh0.AddAMRMeshLevel(false);
       }
@@ -629,10 +772,12 @@ int main(int argc, char **argv) {
 
       mlSol0.Initialize("All");
 
-      InitSol(mlSol0, vName, 0, 1.);
+      if(!restarting) InitSol(mlSol0, vName, 0, 1.);
+      ex46_restart::Fields checkpointFields;
+      checkpointFields.psiName=psiName;checkpointFields.velocityNames=vName;checkpointFields.pressureNames=pName;
 
       Mesh* mshC = mlMsh0.GetLevel(levelC);
-      const double hC = GetMaxElementH(mshC, levelC);
+      const double hC = restarting ? restoredState.hC : GetMaxElementH(mshC, levelC);
 
       // std::vector<double> xc_1 = xc;
       // double r_0 = r;
@@ -646,8 +791,10 @@ int main(int argc, char **argv) {
         amr_correction::Enforce(sol,psiName,levelF,step,stage);
       };
 
-      InitLevelSet(mlSol0, psiName, psi);
-      CorrectPsiAMR(mlSol0,0,"INITIAL_AFTER_AMR_CORRECTION");
+      if(!restarting) {
+        InitLevelSet(mlSol0, psiName, psi);
+        CorrectPsiAMR(mlSol0,0,"INITIAL_AFTER_AMR_CORRECTION");
+      }
 
       // Export solution to VTK (selected levels)
       std::vector<std::string> variablesToBePrinted = {"All"};
@@ -673,25 +820,27 @@ int main(int argc, char **argv) {
       mlmsh1->RefineMesh(numberOfUniformLevels, numberOfUniformLevels, nullptr);
       BBoxToIel bbox1(mlMsh1,0,3);
 
+      mlsol0->AttachSetBoundaryConditionFunction(SetBoundaryCondition);
+      mlsol0->GenerateBdc("All");
+      if(restarting) {
+        // GenerateBdc initializes flags and may write field values: restore the
+        // committed coefficients afterwards, without correction/reinitialization.
+        ex46_restart::RestoreFields(*mlsol0,savedCheckpoint,restartOptions.restartFrom,checkpointFields);
+        InvalidatePhaseGeometryCaches();
+      } else EnforceRK4VelocityBoundary(*mlsol0,vName,levelC,x_min,x_max);
       UpdateColorFunction(*mlsol0, psiName, cName);
       if(levelC < levelF) RestrictPWDCField(*mlsol0, cName, levelC, levelF);
 
-      mlsol0->AttachSetBoundaryConditionFunction(SetBoundaryCondition);
-      mlsol0->GenerateBdc("All");
-      EnforceRK4VelocityBoundary(*mlsol0,vName,levelC,x_min,x_max);
-
-      if(iproc == 0) mkdir("levelsetdiagnostic", 0755);
       const std::string cleanupLedgerFile =
-        "levelsetdiagnostic/cleanup_LC" + std::to_string(levelC) +
+        diagnosticDirectory+"/cleanup_LC" + std::to_string(levelC) +
         "_LF" + std::to_string(levelF) + "_NS" + std::to_string(nSteps) + ".dat";
-      unsupported_phase_cleanup::CleanupState cleanupState;
       if(permanentPhaseCleanup)
         unsupported_phase_cleanup::InitializeCleanupLedger(cleanupLedgerFile,iproc);
 
       // This is the single finalization path for initialization and transported
       // geometry. Accepted Psi and its rebuilt C are used by the next NS solve.
       auto FinalizePhaseGeometry = [&](MultiLevelSolution& sol,
-          unsigned step, double geometryTime, double flowDt) {
+          unsigned step, double geometryTime, double flowDt, bool restoredGeometry) {
         if(!permanentPhaseCleanup) {
           InvalidatePhaseGeometryCaches();
           UpdateColorFunction(sol,psiName,cName);
@@ -712,6 +861,22 @@ int main(int argc, char **argv) {
             std::vector<double>{0.075,0.075,0.} : std::vector<double>{xmin,ymin,zmin};
         parameters.gaugeTarget.resize(dim);
         parameters.psiName=psiName; parameters.colorName=cName;
+        if(restoredGeometry) {
+          // Validate committed geometry without editing Psi or consuming the
+          // original cumulative volume allowance a second time.
+          const auto volumeRule = [&](Mesh& mesh,unsigned geometry,const std::vector<double>& values,
+                                      const std::vector<std::vector<double>>& coordinates) {
+            return CleanupVolumeRule(mesh,geometry,values,coordinates,axisymmetric!=0);
+          };
+          unsupported_phase_cleanup::FinalizationReport report;
+          report.support=unsupported_phase_cleanup::AnalyzeFEM(sol,parameters,
+              phaseCleanupOptions.support,volumeRule,PMatrix);
+          if(!report.support.decision.removals.empty())
+            throw std::runtime_error("Restored checkpoint geometry fails the pressure-support certificate");
+          unsupported_phase_cleanup::AppendCleanupLedger(cleanupLedgerFile,iproc,step,
+                                                         geometryTime,report,cleanupState);
+          return;
+        }
         unsupported_phase_cleanup::DriverOptions driver;
         driver.maximumCoarseCellFraction=phaseCleanupOptions.maxCellVolumeFraction;
         driver.maximumCumulativePhaseFraction=phaseCleanupOptions.maxTotalFraction;
@@ -728,15 +893,29 @@ int main(int argc, char **argv) {
         unsupported_phase_cleanup::AppendCleanupLedger(cleanupLedgerFile,iproc,step,
                                                        geometryTime,report,cleanupState);
       };
-      FinalizePhaseGeometry(*mlsol0,0,0.,0.5*dt);
+      FinalizePhaseGeometry(*mlsol0,completedStep,completedStep*dt,
+                            completedStep==0u ? 0.5*dt : dt,restarting);
 
       ProlongVelocityAndPressureToFineLevel(*mlsol0, vName, pName, levelC);
       LevelSetDiagnostics diagnostics = ComputeLevelSetDiagnostics(*mlsol0, psiName, vName, simulation, cfg, symmetric, axisymmetric, axisCoordinate, symmetryCoordinates);
 
+      if(restarting) {
+        const double oldInner=ex46_restart::GetDouble(savedCheckpoint,"run.inner_area");
+        const double oldOuter=ex46_restart::GetDouble(savedCheckpoint,"run.outer_area");
+        const double tolerance=1.e-10*std::max(std::numeric_limits<double>::min(),std::abs(oldInner)+std::abs(oldOuter));
+        if(!std::isfinite(oldInner) || !std::isfinite(oldOuter) ||
+           !std::isfinite(diagnostics.innerArea) || !std::isfinite(diagnostics.outerArea) ||
+           std::abs(diagnostics.innerArea-oldInner)>tolerance || std::abs(diagnostics.outerArea-oldOuter)>tolerance)
+          throw std::runtime_error("Restored checkpoint phase diagnostics differ from the saved geometry");
+        if(iproc==0)std::cout<<"RESTART geometry check: delta_inner="<<diagnostics.innerArea-oldInner
+            <<", delta_outer="<<diagnostics.outerArea-oldOuter
+            <<", cumulative_removed_1="<<cleanupState.removedVolume[0]
+            <<", cumulative_removed_2="<<cleanupState.removedVolume[1]<<std::endl;
+      }
       const unsigned w = 24;
 
       const std::string diagnosticsFile =
-        "levelsetdiagnostic/diagnostics_LC" + std::to_string(levelC) +
+        diagnosticDirectory+"/diagnostics_LC" + std::to_string(levelC) +
         "_LF" + std::to_string(levelF) + "_NS" + std::to_string(nSteps) + ".dat";
 
       if(iproc == 0) {
@@ -790,15 +969,15 @@ int main(int argc, char **argv) {
 
       // PrintLevelSetDiagnostics(diagnostics, iproc, 0.0, diagnosticsFile);
 
-      const std::string ls_outputdir = "output_ls";
-      const std::string vel_outputdir = "output_vel";
+      const std::string ls_outputdir = outputSegment+"output_ls";
+      const std::string vel_outputdir = outputSegment+"output_vel";
 
       VTKWriter vtkIO(&mlSol0);
-      vtkIO.Write(levelF, ls_outputdir, "biquadratic", variablesToBePrinted, 0);
+      vtkIO.Write(levelF, restarting ? ls_outputdir+"/restored" : ls_outputdir,
+                  "biquadratic", variablesToBePrinted, completedStep/nPrint);
 
       LevelSetDiagnostics final_diagnostics;
 
-      BurstingBubbleState bbState;
       BurstingBubbleOptions bbOptions;
       bbOptions.liquidPositive = false;
       bbOptions.minRadiusOverH = 2.;
@@ -814,14 +993,34 @@ int main(int argc, char **argv) {
       const double bbRhoLiquid = properties.rho2;
       const double bbMuLiquid = properties.mu2;
       const double bbSigma = properties.sigma;
-      const double bbHMin = GetMaxElementH(mlmsh0->GetLevel(levelF), levelF);
-      const std::string bbOutputPrefix = "levelsetdiagnostic/bursting_bubble_LC" + std::to_string(levelC) + "_LF" + std::to_string(levelF) + "_NS" + std::to_string(nSteps);
+      const double bbHMin = restarting ? restoredState.bbHMin : GetMaxElementH(mlmsh0->GetLevel(levelF), levelF);
+      const std::string bbOutputPrefix = diagnosticDirectory+"/bursting_bubble_LC" + std::to_string(levelC) + "_LF" + std::to_string(levelF) + "_NS" + std::to_string(nSteps);
       if(iproc == 0) {
         std::ofstream(bbOutputPrefix + "_jet.dat", std::ios::trunc).close();
         std::ofstream(bbOutputPrefix + "_droplets.dat", std::ios::trunc).close();
       }
 
-      for (unsigned t = 1; t <= 1 + nSteps; t++) {
+      const auto SaveCheckpoint=[&](MultiLevelSolution& solution,unsigned step,
+                                    const LevelSetDiagnostics& measured,bool force) {
+        if(!checkpointEvery || (!force && step%checkpointEvery!=0u && step!=nSteps))return;
+        ex46_restart::Metadata metadata=restartConfiguration;
+        ex46_restart::AppState state;
+        state.completedStep=step;state.dt=dt;state.nPrint=nPrint;state.nReinit=nReinit;
+        state.hC=hC;state.bbHMin=bbHMin;
+        ex46_restart::CaptureApplicationState(metadata,state,cleanupState,bbState);
+        ex46_restart::SetDouble(metadata,"run.inner_area",measured.innerArea);
+        ex46_restart::SetDouble(metadata,"run.outer_area",measured.outerArea);
+        ex46_restart::SetAttribute(metadata,"run.parent_checkpoint",restartOptions.restartFrom);
+        ex46_restart::SetAttribute(metadata,"run.output_segment",outputSegment);
+        const std::string directory=ex46_restart::StepDirectory(checkpointRun,step);
+        ex46_restart::WriteCheckpoint(solution,metadata,directory,checkpointFields);
+        if(iproc==0)std::cout<<"CHECKPOINT complete: "<<directory<<", step="<<step
+                            <<", time="<<std::setprecision(17)<<step*dt<<std::endl;
+      };
+      SaveCheckpoint(*mlsol0,completedStep,diagnostics,true);
+      if(restartOptions.stopSet && restartOptions.stopAfter==completedStep)continue;
+
+      for (unsigned t = completedStep+1u; t <= 1u+nSteps; t++) {
         BBoxToIel& bbox = mlmsh0 == &mlMsh0 ? bbox0 : bbox1;
         BBoxToIel& targetBbox = mlmsh1 == &mlMsh0 ? bbox0 : bbox1;
 
@@ -1115,7 +1314,9 @@ int main(int argc, char **argv) {
         vtkIO2.SetDebugOutput(true);
         if (t % nPrint == 0) {
           vtkIO2.Write(levelC - level0, vel_outputdir, "biquadratic", variablesToBePrinted, t / nPrint);
-          vtkIO3.Write(levelPsi - level0, ls_outputdir, "biquadratic", variablesToBePrinted, t / nPrint);
+          if(legacyPressureReclassification && levelPsi<levelF)
+            vtkIO3.Write(levelPsi-level0,outputSegment+"output_psi_auxiliary",
+                         "biquadratic",variablesToBePrinted,t/nPrint);
         }
 
         for(unsigned i = 0; i < Sol0_C.size(); i++) {
@@ -1161,7 +1362,9 @@ int main(int argc, char **argv) {
           final_diagnostics = ComputeLevelSetDiagnostics(*mlsol0, psiName, vName, simulation, cfg, symmetric, axisymmetric, axisCoordinate, symmetryCoordinates);
 
           VTKWriter vtkIO(mlsol0);
-          vtkIO.Write(levelF, ls_outputdir, "biquadratic", variablesToBePrinted, t / nPrint);
+          // Terminal visualization has averaged velocity, a different stage
+          // from the ordinary continuation state. Never overwrite that frame.
+          vtkIO.Write(levelF, ls_outputdir+"/terminal", "biquadratic", variablesToBePrinted, t / nPrint);
 
           break;
         }
@@ -1278,7 +1481,7 @@ int main(int argc, char **argv) {
         }
         EnforceRK4VelocityBoundary(*mlsol1,vName,levelC,x_min,x_max);
 
-        FinalizePhaseGeometry(*mlsol1,t,time,dt);
+        FinalizePhaseGeometry(*mlsol1,t,time,dt,false);
 
         ProlongVelocityAndPressureToFineLevel(*mlsol1, vName, pName, levelC);
         LevelSetDiagnostics diagnostics = ComputeLevelSetDiagnostics(*mlsol1, psiName, vName, simulation, cfg, symmetric, axisymmetric, axisCoordinate, symmetryCoordinates);
@@ -1307,6 +1510,12 @@ int main(int argc, char **argv) {
 
     }
 
+        const bool stopHere=restartOptions.stopSet && t==restartOptions.stopAfter;
+        SaveCheckpoint(*mlsol0,t,diagnostics,stopHere);
+        if(stopHere) {
+          if(iproc==0)std::cout<<"Stopped after completed step "<<t<<"; startup and terminal half-steps were not repeated."<<std::endl;
+          break;
+        }
   }
 
   // if (nprocs == 1)
@@ -1374,6 +1583,11 @@ void AssembleMultiphase(MultiLevelProblem& ml_prob2) {
 
   if (solPType != mlSol->GetSolutionType(solP2Index)) {
     throw std::runtime_error("Pressure type mismatch");
+  }
+  } catch(const std::exception& error) {
+    if(iproc==0)std::cerr<<"ex46 restart/run error: "<<error.what()<<std::endl;
+    MPI_Abort(MPI_COMM_WORLD,1);
+    return 1;
   }
 
   AssembleGhostPenaltyVelocity(ml_prob2);

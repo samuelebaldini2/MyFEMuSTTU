@@ -85,8 +85,29 @@ OPTIONS_LEFT=true
 
 
 # ============================================================
+# Full-precision checkpoints and restart
+# ============================================================
+
+CHECKPOINT_DIR="${CHECKPOINT_DIR:-checkpoints}"
+CHECKPOINT_EVERY="${CHECKPOINT_EVERY:-}" # empty: print interval; 0: disable
+RESTART_FROM="${RESTART_FROM:-}"       # completed step directory with manifest.chk
+STOP_AFTER_STEP="${STOP_AFTER_STEP:-}" # absolute step; keep original NSTEPS
+
+
+# ============================================================
 # Basic checks
 # ============================================================
+
+if [[ -z "${CHECKPOINT_DIR}" ]]; then
+  echo "ERROR: CHECKPOINT_DIR must not be empty."
+  exit 1
+fi
+for value in "${CHECKPOINT_EVERY}" "${STOP_AFTER_STEP}"; do
+  if [[ -n "${value}" && ! "${value}" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: CHECKPOINT_EVERY and STOP_AFTER_STEP must be nonnegative integers when set."
+    exit 1
+  fi
+done
 
 case "${UNSUPPORTED_PRESSURE_TREATMENT}" in
   cleanup|mean-free|reclassify|off) ;;
@@ -291,6 +312,23 @@ TOTAL_RUNS=$(( \
 
 RUN_INDEX=0
 
+if [[ -n "${RESTART_FROM}" && "${TOTAL_RUNS}" != "1" ]]; then
+  echo "ERROR: RESTART_FROM requires one entry in UNIFORM_LEVELS, ADAPTIVE_LEVELS and NSTEPS."
+  echo "Keep the original grid and NSTEPS values; select the one saved configuration."
+  exit 1
+fi
+
+RESTART_ARGUMENTS=(--checkpoint-dir "${CHECKPOINT_DIR}")
+if [[ -n "${CHECKPOINT_EVERY}" ]]; then
+  RESTART_ARGUMENTS+=(--checkpoint-every "${CHECKPOINT_EVERY}")
+fi
+if [[ -n "${RESTART_FROM}" ]]; then
+  RESTART_ARGUMENTS+=(--restart "${RESTART_FROM}")
+fi
+if [[ -n "${STOP_AFTER_STEP}" ]]; then
+  RESTART_ARGUMENTS+=(--stop-after-step "${STOP_AFTER_STEP}")
+fi
+
 
 # ============================================================
 # Run all requested configurations
@@ -342,6 +380,10 @@ for uniform_levels in "${UNIFORM_LEVELS[@]}"; do
       echo "Mean-free gamma    : ${UNSUPPORTED_PRESSURE_GAMMA}"
       echo "Cleanup support min: ${PHASE_CLEANUP_SUPPORT_MIN} (combined certificate)"
       echo "Psi AMR correction    : ${PSI_AMR_CORRECTION:-on}"
+      echo "Checkpoint root    : ${CHECKPOINT_DIR}"
+      echo "Checkpoint interval: ${CHECKPOINT_EVERY:-print interval}"
+      echo "Restart source     : ${RESTART_FROM:-fresh run}"
+      echo "Stop after step    : ${STOP_AFTER_STEP:-original end}"
       echo "============================================================"
       echo
 
@@ -372,7 +414,8 @@ for uniform_levels in "${UNIFORM_LEVELS[@]}"; do
         --reinit-method "${REINIT_METHOD}" \
         --closest-point-marker-density "${CLOSEST_POINT_MARKER_DENSITY:-1}" \
         --psi-amr-correction "${PSI_AMR_CORRECTION:-on}" \
-        --cut-detection "${CUT_DETECTION}"
+        --cut-detection "${CUT_DETECTION}" \
+        "${RESTART_ARGUMENTS[@]}"
 
       echo
 

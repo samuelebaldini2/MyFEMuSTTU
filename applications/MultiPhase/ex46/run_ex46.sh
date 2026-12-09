@@ -31,10 +31,18 @@ ADAPTIVE_LEVELS=(4)
 LEVEL_OFFSET_PSI=0
 LEVEL_OFFSET=2
 
-# Preserve physical cut geometry and stabilize unsupported coarse pressure
-# variations. Use reclassify only for the previous fine-cell deletion baseline.
-UNSUPPORTED_PRESSURE_TREATMENT="${UNSUPPORTED_PRESSURE_TREATMENT:-mean-free}" # mean-free | reclassify | off
+# Quantitative coarse support + permanent, constrained fine-Psi cleanup.
+# Retained all-cut components keep the first patch's mean-free stabilization.
+UNSUPPORTED_PRESSURE_TREATMENT="${UNSUPPORTED_PRESSURE_TREATMENT:-cleanup}" # cleanup | mean-free | reclassify | off
 UNSUPPORTED_PRESSURE_GAMMA="${UNSUPPORTED_PRESSURE_GAMMA:-0.01}"
+PHASE_CLEANUP_ROOT_THETA="${PHASE_CLEANUP_ROOT_THETA:-1e-3}"
+PHASE_CLEANUP_MAX_GP_DISTANCE="${PHASE_CLEANUP_MAX_GP_DISTANCE:-4}"
+PHASE_CLEANUP_MEAN_MIN="${PHASE_CLEANUP_MEAN_MIN:-1e-8}"
+PHASE_CLEANUP_MAX_VOLUME="${PHASE_CLEANUP_MAX_VOLUME:-0}"
+PHASE_CLEANUP_MAX_CELL_FRACTION="${PHASE_CLEANUP_MAX_CELL_FRACTION:-0.25}"
+PHASE_CLEANUP_MAX_TOTAL_FRACTION="${PHASE_CLEANUP_MAX_TOTAL_FRACTION:-0}"
+PHASE_CLEANUP_REINIT="${PHASE_CLEANUP_REINIT:-auto}"
+CUT_DETECTION="${CUT_DETECTION:-precise}"
 
 # ------------------------------------------------------------
 # Level-set reinitialization
@@ -84,8 +92,8 @@ OPTIONS_LEFT=true
 # ============================================================
 
 case "${UNSUPPORTED_PRESSURE_TREATMENT}" in
-  mean-free|reclassify|off) ;;
-  *) echo "ERROR: UNSUPPORTED_PRESSURE_TREATMENT must be mean-free, reclassify or off."; exit 1 ;;
+  cleanup|mean-free|reclassify|off) ;;
+  *) echo "ERROR: UNSUPPORTED_PRESSURE_TREATMENT must be cleanup, mean-free, reclassify or off."; exit 1 ;;
 esac
 
 if [[ "${SURFACE_WEIGHTS}" != "1" && "${SURFACE_WEIGHTS}" != "3" ]]; then
@@ -317,7 +325,7 @@ for uniform_levels in "${UNIFORM_LEVELS[@]}"; do
 
       echo
       echo "============================================================"
-      echo "ex43 run ${RUN_INDEX}/${TOTAL_RUNS}"
+      echo "ex46 run ${RUN_INDEX}/${TOTAL_RUNS}"
       echo "============================================================"
       echo "MPI ranks          : ${NPROC}"
       echo "Uniform levels     : ${uniform_levels}"
@@ -335,6 +343,10 @@ for uniform_levels in "${UNIFORM_LEVELS[@]}"; do
       echo "Reinit method      : ${REINIT_METHOD}"
       echo "Pressure treatment : ${UNSUPPORTED_PRESSURE_TREATMENT}"
       echo "Mean-free gamma    : ${UNSUPPORTED_PRESSURE_GAMMA}"
+      echo "Cleanup root theta : ${PHASE_CLEANUP_ROOT_THETA}"
+      echo "Cleanup GP distance: ${PHASE_CLEANUP_MAX_GP_DISTANCE}"
+      echo "Cleanup mean bound : ${PHASE_CLEANUP_MEAN_MIN}"
+      echo "Cleanup reinit     : ${PHASE_CLEANUP_REINIT}"
       echo "Psi AMR correction    : ${PSI_AMR_CORRECTION:-on}"
       echo "============================================================"
       echo
@@ -349,6 +361,13 @@ for uniform_levels in "${UNIFORM_LEVELS[@]}"; do
         --level-offset-psi "${LEVEL_OFFSET_PSI}" \
         --unsupported-pressure-treatment "${UNSUPPORTED_PRESSURE_TREATMENT}" \
         --unsupported-pressure-gamma "${UNSUPPORTED_PRESSURE_GAMMA}" \
+        --phase-cleanup-root-theta "${PHASE_CLEANUP_ROOT_THETA}" \
+        --phase-cleanup-max-gp-distance "${PHASE_CLEANUP_MAX_GP_DISTANCE}" \
+        --phase-cleanup-mean-min "${PHASE_CLEANUP_MEAN_MIN}" \
+        --phase-cleanup-max-volume "${PHASE_CLEANUP_MAX_VOLUME}" \
+        --phase-cleanup-max-cell-fraction "${PHASE_CLEANUP_MAX_CELL_FRACTION}" \
+        --phase-cleanup-max-total-fraction "${PHASE_CLEANUP_MAX_TOTAL_FRACTION}" \
+        --phase-cleanup-reinit "${PHASE_CLEANUP_REINIT}" \
         --cutfem-integration "${CUTFEM_INTEGRATION}" \
         --surface-moment-order "${SURFACE_MOMENT_ORDER}" \
         --surface-weights "${SURFACE_WEIGHTS}" \
@@ -362,7 +381,7 @@ for uniform_levels in "${UNIFORM_LEVELS[@]}"; do
         --reinit-method "${REINIT_METHOD}" \
         --closest-point-marker-density "${CLOSEST_POINT_MARKER_DENSITY:-1}" \
         --psi-amr-correction "${PSI_AMR_CORRECTION:-on}" \
-        --cut-detection boundary
+        --cut-detection "${CUT_DETECTION}"
 
       echo
 

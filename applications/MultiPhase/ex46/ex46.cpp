@@ -56,14 +56,116 @@ bool printdb = false;
 #include "../includeLS/UnsupportedPressureStabilization.hpp"
 #include "../includeLS/EnrichedReinit.hpp"
 #include "../includeLS/utils/TwoPhaseAMRCorrection.hpp"
+#include "../includeLS/UnsupportedPhaseCleanup.hpp"
+#include "../includeLS/UnsupportedPhasePsiCleanup.hpp"
+#include "../includeLS/UnsupportedPhaseCleanupDriver.hpp"
 
-enum class UnsupportedPressureTreatment { MeanFree, Reclassify, Off };
-UnsupportedPressureTreatment unsupportedPressureTreatment = UnsupportedPressureTreatment::MeanFree;
+enum class UnsupportedPressureTreatment { Cleanup, MeanFree, Reclassify, Off };
+UnsupportedPressureTreatment unsupportedPressureTreatment = UnsupportedPressureTreatment::Cleanup;
 double unsupportedPressureGamma = 0.01;
+
+struct PhaseCleanupRuntimeOptions {
+  unsupported_phase_cleanup::Options support;
+  // Auto allowance: this fraction of the largest coarse cell in the component.
+  double maxCellVolumeFraction = 0.25;
+  // Zero disables the optional cumulative cap; every deletion is still logged.
+  double maxTotalFraction = 0.;
+  bool alwaysReinitialize = false;
+};
+PhaseCleanupRuntimeOptions phaseCleanupOptions;
+
+bool ParsePhaseCleanupOption(int argc, char** argv, int& i) {
+  const std::string key = argv[i];
+  if(key.compare(0,16,"--phase-cleanup-") != 0) return false;
+  if(i+1 >= argc) throw std::invalid_argument("Missing value for " + key);
+  const std::string value = argv[++i];
+  if(key == "--phase-cleanup-reinit") {
+    if(value != "auto" && value != "always")
+      throw std::invalid_argument("--phase-cleanup-reinit must be auto or always");
+    phaseCleanupOptions.alwaysReinitialize = value == "always";
+    return true;
+  }
+  if(key == "--phase-cleanup-max-gp-distance") {
+    if(value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
+      throw std::invalid_argument("--phase-cleanup-max-gp-distance requires an unsigned integer");
+    const unsigned long parsed = std::stoul(value);
+    if(parsed > std::numeric_limits<unsigned>::max())
+      throw std::invalid_argument("--phase-cleanup-max-gp-distance is out of range");
+    phaseCleanupOptions.support.maxGPDistance = static_cast<unsigned>(parsed);
+    return true;
+  }
+  std::size_t consumed = 0;
+  const double parsed = std::stod(value,&consumed);
+  if(consumed != value.size() || !std::isfinite(parsed))
+    throw std::invalid_argument("Expected a finite number for " + key);
+  if(key == "--phase-cleanup-root-theta") phaseCleanupOptions.support.thetaRoot = parsed;
+  else if(key == "--phase-cleanup-mean-min") phaseCleanupOptions.support.meanMin = parsed;
+  else if(key == "--phase-cleanup-max-volume") phaseCleanupOptions.support.maxComponentVolume = parsed;
+  else if(key == "--phase-cleanup-max-cell-fraction") phaseCleanupOptions.maxCellVolumeFraction = parsed;
+  else if(key == "--phase-cleanup-max-total-fraction") phaseCleanupOptions.maxTotalFraction = parsed;
+  else throw std::invalid_argument("Unknown phase-cleanup option " + key);
+  return true;
+}
 
 std::vector<std::vector<std::vector < std::vector < std::pair < unsigned, double> > > > > PMatrix(6); //projection matrix between elements;
 
 CutFemIntegration cutFemIntegration;
+
+void InvalidatePhaseGeometryCaches() {
+  for(auto* rule : cfw) if(rule) rule->ClearMap();
+  for(auto* rule : cfwLS) if(rule) rule->ClearCache();
+  for(auto& rule : surfaceRules) if(rule) rule->ClearCache();
+}
+
+bool StrictSinglePhaseGeometry(MultiLevelSolution& sol,const std::string& name,unsigned level) {
+  Mesh& mesh=*sol.GetMultilevelMesh()->GetLevel(level);
+  const auto& field=*sol.GetSolutionLevel(level)->_Sol[sol.GetIndex(name.c_str())];
+  int local=0,global=0;
+  unsupported_phase_cleanup::fem_detail::LocalStage("empty-interface verification",[&](){
+    for(unsigned e=mesh._elementOffset[mesh.processor_id()];
+        e<mesh._elementOffset[mesh.processor_id()+1];++e) {
+      const int phase=unsupported_phase_cleanup::detail::precisePhase(mesh,e,field,12u);
+      local |= phase<0 ? 1 : phase>0 ? 2 : 4;
+    }
+  });
+  MPI_Allreduce(&local,&global,1,MPI_INT,MPI_BOR,MPI_COMM_WORLD);
+  return global==1 || global==2;
+}
+
+// Use exactly the volume weights and Gauss rule selected in AssembleMultiphase.
+// Surface weights are discarded here; no existing planar diagnostic is changed.
+unsupported_phase_cleanup::VolumeRule CleanupVolumeRule(
+    Mesh& mesh, unsigned geometry, const std::vector<double>& psi,
+    const std::vector<std::vector<double>>& coordinates, const bool axisymmetric) {
+  unsupported_phase_cleanup::VolumeRule result;
+  const bool tangential = cutFemIntegration == CutFemIntegration::Quadratic && !axisymmetric;
+  result.fem = tangential ? surfaceFem->GetFiniteElement(geometry,2u) :
+                          fem.GetFiniteElement(geometry,2u);
+  const unsigned count = result.fem->GetGaussPointNumber();
+  std::vector<double> surface(count,0.);
+  result.phase1.assign(count,0.);
+  const CutFemLevelSetData field(static_cast<GeomElType>(geometry),psi,1u,TwoPhaseCutDetection());
+  if(tangential) {
+    auto* rule = surfaceRules.at(geometry).get();
+    if(!rule || rule->GetGaussQuadraturePointNumber() != count)
+      throw std::runtime_error("Cleanup/NS surface quadrature mismatch");
+    if(mesh.GetDimension() == 3u && surfaceWeightCount == 3u) {
+      std::vector<std::vector<double>> normals;
+      rule->GetTangentialAndNormalSurfaceWeightsFromLevelSetData(
+          field,coordinates,result.phase1,surface,normals,1.e-8,1.e-8);
+    } else {
+      rule->GetTangentialSurfaceWeightsFromLevelSetData(
+          field,coordinates,result.phase1,surface,1.e-8,1.e-8);
+    }
+  } else {
+    auto* rule = cfwLS.at(geometry);
+    if(!rule || rule->GetGaussQuadraturePointNumber() != count)
+      throw std::runtime_error("Cleanup/NS volume quadrature mismatch");
+    rule->GetPhysicalSurfaceWeightsFromLevelSetData(
+        field,coordinates,result.phase1,surface,1.e-8,1.e-8);
+  }
+  return result;
+}
 
 struct TaylorHood {
   struct Variable {
@@ -155,19 +257,21 @@ int main(int argc, char **argv) {
   SimulationArgs args;
   bool psiAmrCorrection = true;
   enriched_reinit::ReinitOptions reinitOptions;
-  TwoPhaseCutDetection() = CutFemLevelSetData::Detection::Boundary;
+  TwoPhaseCutDetection() = CutFemLevelSetData::Detection::Precise;
 
   try {
     for(int i = 1; i < argc; ++i) {
       if(enriched_reinit::ParseReinitOption(argc, argv, i, reinitOptions)) continue;
+      if(ParsePhaseCleanupOption(argc, argv, i)) continue;
       const std::string option = argv[i];
       if(option == "--unsupported-pressure-treatment") {
         if(i+1 >= argc) throw std::invalid_argument("Missing --unsupported-pressure-treatment value.");
         const std::string value = argv[++i];
-        if(value == "mean-free") unsupportedPressureTreatment = UnsupportedPressureTreatment::MeanFree;
+        if(value == "cleanup") unsupportedPressureTreatment = UnsupportedPressureTreatment::Cleanup;
+        else if(value == "mean-free") unsupportedPressureTreatment = UnsupportedPressureTreatment::MeanFree;
         else if(value == "reclassify") unsupportedPressureTreatment = UnsupportedPressureTreatment::Reclassify;
         else if(value == "off") unsupportedPressureTreatment = UnsupportedPressureTreatment::Off;
-        else throw std::invalid_argument("--unsupported-pressure-treatment must be mean-free, reclassify or off.");
+        else throw std::invalid_argument("--unsupported-pressure-treatment must be cleanup, mean-free, reclassify or off.");
         continue;
       }
       if(option == "--unsupported-pressure-gamma") {
@@ -180,9 +284,16 @@ int main(int argc, char **argv) {
         continue;
       }
       if(option == "--help" || option == "-h") std::cout
-        << "  --unsupported-pressure-treatment mean-free|reclassify|off (default mean-free)\n"
+        << "  --unsupported-pressure-treatment cleanup|mean-free|reclassify|off (default cleanup)\n"
         << "  --unsupported-pressure-gamma G (default 0.01, positive)\n"
-        << "  mean-free/off retain finest cut geometry; --level-offset-psi only affects legacy reclassify mode.\n";
+        << "  cleanup edits finest Psi; mean-free/off retain it. --level-offset-psi only affects legacy reclassify.\n"
+        << "  --phase-cleanup-root-theta T (default 1e-3, 0<T<=1; 1 keeps only old pure-root support)\n"
+        << "  --phase-cleanup-max-gp-distance N (default 4, a support distance, not a DOF limit)\n"
+        << "  --phase-cleanup-mean-min B (default 1e-8, squared normalized coupling lower bound)\n"
+        << "  --phase-cleanup-max-volume V (default 0: use coarse-cell fraction below)\n"
+        << "  --phase-cleanup-max-cell-fraction F (default 0.25, per-component physical volume allowance)\n"
+        << "  --phase-cleanup-max-total-fraction F (default 0: report cumulative loss without a hard cap)\n"
+        << "  --phase-cleanup-reinit auto|always (default auto, preserves retained interface DOFs)\n";
       if(option == "--psi-amr-correction") {
         if(i+1 >= argc) throw std::invalid_argument("Missing --psi-amr-correction value.");
         const std::string value = argv[++i];
@@ -196,7 +307,7 @@ int main(int argc, char **argv) {
         TwoPhaseCutDetection() = CutFemLevelSetData::ParseDetection(argv[++i]);
         continue;
       }
-      if(option == "--help" || option == "-h") std::cout << "  --cut-detection boundary|precise (default boundary, all levels)\n";
+      if(option == "--help" || option == "-h") std::cout << "  --cut-detection boundary|precise (default precise; cleanup requires precise)\n";
       if(option == "--surface-moment-order") {
         if(i+1 >= argc) throw std::invalid_argument("Missing --surface-moment-order value.");
         const std::string value = argv[++i];
@@ -215,6 +326,16 @@ int main(int argc, char **argv) {
     }
     surfaceQuadratureRules = FELevelSetMoments::OuterQuadratureRules::ParseArguments(argc,argv);
     args = ParseSimulationArgs(argc,argv,CutFemIntegration::Quadratic);
+    unsupported_phase_cleanup::detail::ValidateOptions(phaseCleanupOptions.support);
+    if(!std::isfinite(phaseCleanupOptions.maxCellVolumeFraction) ||
+       phaseCleanupOptions.maxCellVolumeFraction <= 0. ||
+       !std::isfinite(phaseCleanupOptions.maxTotalFraction) ||
+       phaseCleanupOptions.maxTotalFraction < 0. || phaseCleanupOptions.maxTotalFraction > 1.)
+      throw std::invalid_argument("Invalid phase-cleanup volume allowance");
+    if(unsupportedPressureTreatment == UnsupportedPressureTreatment::Cleanup &&
+       (TwoPhaseCutDetection() != CutFemLevelSetData::Detection::Precise ||
+        args.cutFemIntegration != CutFemIntegration::Quadratic || !psiAmrCorrection))
+      throw std::invalid_argument("cleanup requires --cut-detection precise, --cutfem-integration quadratic and --psi-amr-correction on");
   }
   catch (const std::exception& e) {
 
@@ -236,9 +357,12 @@ int main(int argc, char **argv) {
   const unsigned levelOffsetPsi = args.levelOffsetPsi;
   const bool legacyPressureReclassification =
       unsupportedPressureTreatment == UnsupportedPressureTreatment::Reclassify;
+  const bool permanentPhaseCleanup =
+      unsupportedPressureTreatment == UnsupportedPressureTreatment::Cleanup;
   if(iproc == 0) {
     std::cout << "Unsupported pressure treatment: "
-              << (legacyPressureReclassification ? "legacy fine-cell reclassification" :
+              << (permanentPhaseCleanup ? "quantitative coarse support with permanent fine-Psi cleanup" :
+                  legacyPressureReclassification ? "legacy fine-cell reclassification" :
                   unsupportedPressureTreatment == UnsupportedPressureTreatment::MeanFree ?
                   "mean-free coarse-cell stabilization" : "off (ordinary ghost penalty retained)")
               << ", gamma = " << unsupportedPressureGamma << std::endl;
@@ -570,12 +694,74 @@ int main(int argc, char **argv) {
       mlsol0->GenerateBdc("All");
       EnforceRK4VelocityBoundary(*mlsol0,vName,levelC,x_min,x_max);
 
+      if(iproc == 0) mkdir("levelsetdiagnostic", 0755);
+      const std::string cleanupLedgerFile =
+        "levelsetdiagnostic/cleanup_LC" + std::to_string(levelC) +
+        "_LF" + std::to_string(levelF) + "_NS" + std::to_string(nSteps) + ".dat";
+      unsupported_phase_cleanup::CleanupState cleanupState;
+      if(permanentPhaseCleanup)
+        unsupported_phase_cleanup::InitializeCleanupLedger(cleanupLedgerFile,iproc);
+
+      // This is the single finalization path for initialization and transported
+      // geometry. Accepted Psi and its rebuilt C are used by the next NS solve.
+      auto FinalizePhaseGeometry = [&](MultiLevelSolution& sol, BBoxToIel& currentBbox,
+          unsigned step, double geometryTime, double flowDt) {
+        if(!permanentPhaseCleanup) {
+          InvalidatePhaseGeometryCaches();
+          UpdateColorFunction(sol,psiName,cName);
+          if(levelC<levelF) RestrictPWDCField(sol,cName,levelC,levelF);
+          return;
+        }
+        unsupported_phase_cleanup::FEMParameters parameters;
+        parameters.levelC=levelC; parameters.levelF=levelF;
+        parameters.axisymmetric=axisymmetric!=0; parameters.axisCoordinate=axisCoordinate;
+        parameters.dt=flowDt;
+        parameters.rho={{properties.rho1,properties.rho2}};
+        parameters.mu={{properties.mu1,properties.mu2}};
+        parameters.velocityNames=vName;
+        parameters.psiName=psiName; parameters.colorName=cName;
+        unsupported_phase_cleanup::DriverOptions driver;
+        driver.maximumCoarseCellFraction=phaseCleanupOptions.maxCellVolumeFraction;
+        driver.maximumCumulativePhaseFraction=phaseCleanupOptions.maxTotalFraction;
+        driver.alwaysReinitialize=phaseCleanupOptions.alwaysReinitialize;
+        unsupported_phase_cleanup::PsiOptions psiCleanupOptions;
+        psiCleanupOptions.referenceLength=hC;
+        const auto volumeRule = [&](Mesh& mesh,unsigned geometry,const std::vector<double>& values,
+                                    const std::vector<std::vector<double>>& coordinates) {
+          return CleanupVolumeRule(mesh,geometry,values,coordinates,axisymmetric!=0);
+        };
+        const auto reinitializeEditedField = [&]() {
+          LevelSetMarkersCurved::Options markerOptions;
+          const bool closest = reinitOptions.method==enriched_reinit::ReinitMethod::ClosestPoint;
+          if(closest && reinitOptions.closestPointMarkerDensity>1) {
+            markerOptions.spacing/=reinitOptions.closestPointMarkerDensity;
+            markerOptions.maxDepth+=reinitOptions.closestPointMarkerDensity==2 ? 1u : 2u;
+          }
+          LevelSetMarkersCurved editedMarkers(psiName,dim,markerOptions);
+          std::vector<MyVector<double>> points;
+          MyVector<int> parentElements;
+          std::vector<std::vector<double>> noInflow(dim);
+          editedMarkers.GetCutElementPoints(sol,points,parentElements,noInflow);
+          const unsigned long long local=points.empty() ? 0u : points[0].end()-points[0].begin();
+          unsigned long long total=0;
+          MPI_Allreduce(&local,&total,1,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
+          if(!total) throw std::runtime_error("Cleanup reinitialization found no markers for a nonempty interface");
+          enriched_reinit::Reinitialize(sol,psiName,m,points,currentBbox,reinitOptions,
+              axisymmetric!=0,axisCoordinate,x_min,x_max,closest ? &parentElements : nullptr);
+        };
+        const auto report=unsupported_phase_cleanup::FinalizeFEMGeometry(sol,parameters,
+            phaseCleanupOptions.support,psiCleanupOptions,driver,
+            cleanupState,volumeRule,PMatrix,InvalidatePhaseGeometryCaches,reinitializeEditedField,
+            step==0 ? "INITIAL_GEOMETRY" : "TRANSPORTED_GEOMETRY");
+        unsupported_phase_cleanup::AppendCleanupLedger(cleanupLedgerFile,iproc,step,
+                                                       geometryTime,report,cleanupState);
+      };
+      FinalizePhaseGeometry(*mlsol0,bbox0,0,0.,0.5*dt);
+
       ProlongVelocityAndPressureToFineLevel(*mlsol0, vName, pName, levelC);
       LevelSetDiagnostics diagnostics = ComputeLevelSetDiagnostics(*mlsol0, psiName, vName, simulation, cfg, symmetric, axisymmetric, axisCoordinate, symmetryCoordinates);
 
       const unsigned w = 24;
-
-      if(iproc == 0) mkdir("levelsetdiagnostic", 0755);
 
       const std::string diagnosticsFile =
         "levelsetdiagnostic/diagnostics_LC" + std::to_string(levelC) +
@@ -1059,9 +1245,18 @@ int main(int argc, char **argv) {
         }
 
         if(t % nReinit == 0) {
-          enriched_reinit::Reinitialize(*mlsol0,psiName,m,X0,bbox,reinitOptions,axisymmetric != 0,axisCoordinate,x_min,x_max,closestPointStep ? &X0Iel : nullptr);
-          CorrectPsiAMR(*mlsol0,t,"AFTER_REINIT_AMR_CORRECTION");
-          markers.GetCutElementPoints(*mlsol0, X0, X0Iel, inflow_markers);
+          const unsigned long long local=X0.empty() ? 0u : X0[0].end()-X0[0].begin();
+          unsigned long long total=0;
+          MPI_Allreduce(&local,&total,1,MPI_UNSIGNED_LONG_LONG,MPI_SUM,MPI_COMM_WORLD);
+          if(total) {
+            enriched_reinit::Reinitialize(*mlsol0,psiName,m,X0,bbox,reinitOptions,axisymmetric != 0,axisCoordinate,x_min,x_max,closestPointStep ? &X0Iel : nullptr);
+            CorrectPsiAMR(*mlsol0,t,"AFTER_REINIT_AMR_CORRECTION");
+            markers.GetCutElementPoints(*mlsol0, X0, X0Iel, inflow_markers);
+          } else if(!StrictSinglePhaseGeometry(*mlsol0,psiName,levelF)) {
+            throw std::runtime_error("Reinitialization found no markers but Psi is not a certified single phase");
+          } else if(iproc==0) {
+            std::cout<<"REINIT: skipped; certified single phase has no remaining interface"<<std::endl;
+          }
         }
 
         // if (t == 1)
@@ -1110,15 +1305,7 @@ int main(int argc, char **argv) {
         }
         EnforceRK4VelocityBoundary(*mlsol1,vName,levelC,x_min,x_max);
 
-        UpdateColorFunction(*mlsol1, psiName, cName);
-        if(levelC < levelF) RestrictPWDCField(*mlsol1, cName, levelC, levelF);
-
-        for(unsigned i = 0; i < cfw.size(); i++) cfw[i]->ClearMap();
-        if(cutFemIntegration == CutFemIntegration::Quadratic) {
-          for(auto* rule : cfwLS) {
-            if(rule != nullptr) rule->ClearCache();
-          }
-        }
+        FinalizePhaseGeometry(*mlsol1,targetBbox,t,time,dt);
 
         ProlongVelocityAndPressureToFineLevel(*mlsol1, vName, pName, levelC);
         LevelSetDiagnostics diagnostics = ComputeLevelSetDiagnostics(*mlsol1, psiName, vName, simulation, cfg, symmetric, axisymmetric, axisCoordinate, symmetryCoordinates);
@@ -1230,7 +1417,8 @@ void AssembleMultiphase(MultiLevelProblem& ml_prob2) {
     throw std::runtime_error("Pressure type must be 3 or 0");
   }
 
-  if(unsupportedPressureTreatment == UnsupportedPressureTreatment::MeanFree) {
+  if(unsupportedPressureTreatment == UnsupportedPressureTreatment::MeanFree ||
+     unsupportedPressureTreatment == UnsupportedPressureTreatment::Cleanup) {
     unsupported_pressure::AssembleMeanFreePressure(ml_prob2, true, unsupportedPressureGamma);
     unsupported_pressure::AssembleMeanFreePressure(ml_prob2, false, unsupportedPressureGamma);
   }

@@ -37,13 +37,16 @@ struct Report {
   Error before, after;
   unsigned iterations = 0, backtracks = 0, closureSteps = 0;
   double shift = 0., maxChange = 0.;
-  bool localConverged = false;
+  bool localConverged = false, rolledBack = false;
 };
 
-enum class Correction { Off, Local, Global };
+enum class Correction { Off, Local, Global, Guarded };
 
 inline const char* modeName(Correction mode) {
-  return mode == Correction::Off ? "off" : mode == Correction::Global ? "global" : "on";
+  if (mode == Correction::Off) return "off";
+  if (mode == Correction::Global) return "global";
+  if (mode == Correction::Guarded) return "guarded";
+  return "on";
 }
 
 class Reconstruction {
@@ -153,17 +156,12 @@ public:
     const Field predictor = psi;
     Field next, trial(psi.size());
     double slope = 0.;
-    if (mode == Correction::Global) {
-      // A constant shift is the sum of all nodal directions by partition
-      // of unity. Only the scalar area constraint is active in this control.
-      for (unsigned k = 0; k < grid.cells(); ++k) {
-        const auto cut = integrate(psi, grid.element(k), true);
-        for (double d : cut.jacobian) slope += d*grid.cellArea();
-      }
-    }
-    for (unsigned step = 0; mode == Correction::Local && step < 6; ++step) {
-      if (report.after.maximum <= localTolerance &&
-          std::abs(report.after.total - area(grid,target)) <= areaTolerance) break;
+    const double wanted = area(grid, target);
+    const auto converged = [&] {
+      return report.after.maximum <= localTolerance &&
+             std::abs(report.after.total - wanted) <= areaTolerance;
+    };
+    for (unsigned step = 0; mode != Correction::Global && step < 6 && !converged(); ++step) {
       if (!candidate(predictor, psi, target, next, slope)) break;
       bool accepted = false;
       for (double alpha = 1.; alpha >= 1./64.; alpha *= .5) {
@@ -180,6 +178,22 @@ public:
         ++report.backtracks;
       }
       if (!accepted) break;
+    }
+    // A decrease in the residual alone does not bound the nodal change.
+    // In guarded mode discard the entire local trial if either test fails.
+    if (mode == Correction::Guarded && !converged()) {
+      psi = predictor;
+      report.after = report.before;
+      report.rolledBack = true;
+    }
+    if (mode == Correction::Global || report.rolledBack) {
+      slope = 0.;
+      // A constant shift is the sum of all nodal directions by partition
+      // of unity. Only the scalar area constraint is active in this control.
+      for (unsigned k = 0; k < grid.cells(); ++k) {
+        const auto cut = integrate(psi, grid.element(k), true);
+        for (double d : cut.jacobian) slope += d*grid.cellArea();
+      }
     }
     closeArea(psi, target, slope, report);
     report.localConverged = report.after.maximum <= localTolerance;

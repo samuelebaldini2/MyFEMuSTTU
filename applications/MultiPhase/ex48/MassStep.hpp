@@ -91,7 +91,7 @@ public:
              "l1_before,l1_after,max_before,max_after,local_converged,iterations,"
              "backtracks,closure_steps,shift,max_q,substeps,seconds,planar_area,"
              "center_y,mean_v,circularity,center_x,mean_u,perimeter,outer_area,total_area,"
-             "flow_seconds,step_seconds,velocity_time,color_min,color_max\n";
+             "flow_seconds,step_seconds,velocity_time,color_min,color_max,local_rollback\n";
     });
     publish("Ccons", color, cells);
   }
@@ -142,7 +142,7 @@ public:
           << ',' << planar.outerArea << ',' << planar.totalArea << ',' << flowSeconds
           << ',' << (step ? MPI_Wtime()-stepStart : 0.) << ',' << (step ? (step-.5)*dt : 0.)
           << ',' << *std::min_element(color.begin(), color.end())
-          << ',' << *std::max_element(color.begin(), color.end()) << std::endl;
+          << ',' << *std::max_element(color.begin(), color.end()) << ',' << report.rolledBack << std::endl;
       std::ostringstream line;
       line << std::scientific << std::setprecision(5) << (benchmark.empty() ? "rb1" : benchmark)
                 << " step=" << step << " area drift=" << report.after.total-initial

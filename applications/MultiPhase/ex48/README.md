@@ -18,7 +18,8 @@ cd build/applications/MultiPhase/ex48
 ./run_benchmarks.sh
 ```
 
-The launcher runs RB1 and RB2 with correction off and on. It writes one
+The launcher runs RB1 and RB2 with correction off and with the guarded
+local method. It writes one
 log and CSV per run and calls `python3 compare_bubbles.py` after all four
 finish. Its default is one MPI rank and no VTK snapshots. To use multiple
 MPI ranks and save snapshots at 30-step intervals, set `NPROC` and
@@ -27,7 +28,7 @@ MPI ranks and save snapshots at 30-step intervals, set `NPROC` and
 For a single run use, for example,
 
 ```sh
-./run_ex48.sh --benchmark rb2 --mass on --print-every 0
+./run_ex48.sh --benchmark rb2 --mass guarded --print-every 0
 ```
 
 For a separate control that uses only a global scalar shift, run
@@ -37,8 +38,27 @@ the accepted area onto the same conservative target without trying
 to fit each cell. It uses the sum of the nine cut derivatives to
 initialize the scalar solve. The original `on` path still applies the
 local reconstruction and then closes any remaining global defect.
-To compare saved histories without running FEMuS again, use
-`python3 compare_bubbles.py --modes on global` or select one mode.
+The optional `guarded` mode attempts the same six local updates. It
+keeps the result only when both the cell and area tolerances are met.
+Otherwise it discards all local updates and applies the scalar shift
+to the original predictor. This distinguishes global conservation from
+local convergence. The original `on` path can accept large intermediate
+updates even when the global defect is small.
+
+Use `./run_benchmarks.sh guarded global` to run both controls against
+the uncorrected cases. The script always includes `off`. To compare saved histories without
+running FEMuS again, use `python3 compare_bubbles.py --modes guarded global`
+or supply any combination of the three correction modes. The comparison
+requires a complete history for each selected case and mode.
+
+**Reproducing the original local method.** Use `--mass on` with
+`run_ex48.sh` to investigate it separately. In the 64 × 64 RB1 test
+with one MPI rank, the original method advanced through step 109.
+At step 110 the RK4 departure left the domain after severe interface
+distortion. The launcher defaults to `guarded` for the full suite.
+Supplying `on` explicitly to `run_benchmarks.sh` reproduces the original
+experiment and can interrupt the suite. A direct run without a mass
+option still uses the original method for backward compatibility.
 
 The benchmark preset fixes 300 steps over [0,3], Δt = 0.01. It uses
 the full 1 × 2 domain with an 8 × 8 base mesh and five uniform
@@ -67,7 +87,7 @@ selection. They are distinct from the area obtained by integrating the
 positive Q2 region. Small overshoots of planar circularity above one
 can occur.
 
-The four `rb1_mass_{off,on}.csv` and `rb2_mass_{off,on}.csv` histories
+The four `rb1_mass_{off,guarded}.csv` and `rb2_mass_{off,guarded}.csv` histories
 contain 301 rows each. Re-running a configuration replaces its files.
 The comparison script checks for missing steps and nonfinite values,
 then produces three tables.
@@ -121,7 +141,7 @@ the same correction setting.
 | `--stop-after-step` | 0 | Stop early while keeping the original step size, or use 0 for the full run |
 | `--print-every` | 30 | VTK interval in steps, or 0 to disable |
 | `--reinit-every` | 30 | Closest-point reinitialization interval in steps, or 0 to disable |
-| `--mass` | on | Use `off` to leave the interface unchanged after advection, or `global` for scalar closure only. All three modes transport the conservative fractions |
+| `--mass` | on | Use `off` for advection alone, `global` for scalar closure, `guarded` for local reconstruction with rollback, or `on` for the original method. All modes transport the conservative fractions |
 
 The full RB1 box is [0,1] × [0,2]. The initial radius is 0.25, the center
 is (0.5, 0.5), and the area is π/16. The shared RB1 configuration supplies
@@ -201,6 +221,7 @@ CSV. The velocity is the staggered velocity used for that transport step.
 | `max_before`, `max_after` | Largest absolute cell fraction error, including inactive cells |
 | `local_converged` | Local tolerance reached with correction enabled, or the initial state |
 | `iterations`, `backtracks`, `closure_steps`, `shift`, `max_q` | Accepted Newton updates, rejected trials, scalar trials, scalar shift and maximum nodal change |
+| `local_rollback` | One if guarded mode discarded its local result. Iterations and backtracks still count the work spent on it. The shift and nodal change describe the accepted field |
 | `substeps`, `seconds` | Color substeps and elapsed mass-step time including field publication |
 | `planar_area`, `center_y`, `mean_v`, `circularity` | Existing planar diagnostics from ex46, with a different area approximation |
 

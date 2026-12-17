@@ -30,7 +30,8 @@ struct Options {
         if (value == "on") correction = Correction::Local;
         else if (value == "off") correction = Correction::Off;
         else if (value == "global") correction = Correction::Global;
-        else throw std::invalid_argument("Use --mass on|off|global");
+        else if (value == "guarded") correction = Correction::Guarded;
+        else throw std::invalid_argument("Use --mass on|off|global|guarded");
         continue;
       }
       if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos ||

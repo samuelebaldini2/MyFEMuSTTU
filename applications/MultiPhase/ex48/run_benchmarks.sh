@@ -3,8 +3,15 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}" OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
-modes=(on)
-if [[ "${INCLUDE_GLOBAL:-0}" == 1 ]]; then modes+=(global); fi
+# Explicit modes can be selected independently of the original local method.
+modes=("${@:-guarded}")
+if (( $# == 0 )) && [[ "${INCLUDE_GLOBAL:-0}" == 1 ]]; then modes+=(global); fi
+for mode in "${modes[@]}"; do
+  case "$mode" in
+    on|guarded|global) ;;
+    *) echo "Use ./run_benchmarks.sh [on] [guarded] [global]" >&2; exit 1 ;;
+  esac
+done
 for case_name in rb1 rb2; do
   for mode in off "${modes[@]}"; do
     label="${case_name}_mass_${mode}"

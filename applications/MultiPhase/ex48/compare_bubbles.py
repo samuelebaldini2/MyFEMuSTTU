@@ -17,6 +17,10 @@ def read_history(name):
     if len(rows) != STEPS + 1:
         raise ValueError(f"{name} needs step 0 through {STEPS}, got {len(rows)} rows")
     for step, row in enumerate(rows):
+        if not name.endswith("_guarded.csv"):
+            row.setdefault("local_rollback", 0.)  # histories before guarded mode
+        if row["local_rollback"] not in (0., 1.) or (row["local_rollback"] and not name.endswith("_guarded.csv")):
+            raise ValueError(f"Unexpected rollback in {name} at step {step}")
         if not all(math.isfinite(x) for x in row.values()):
             raise ValueError(f"{name} contains nonfinite values at step {step}")
         if (row["step"] != step or abs(row["time"] - step*DT) > 1e-12
@@ -76,6 +80,7 @@ def summarize(rows, enabled):
     result["max_iterations"] = max(r["iterations"] for r in steps)
     result["total_backtracks"] = sum(r["backtracks"] for r in steps)
     result["total_closure_trials"] = sum(r["closure_steps"] for r in steps)
+    result["steps_rolled_back"] = sum(r["local_rollback"] for r in steps)
     result["steps_with_closure"] = sum(r["closure_steps"] > 0 for r in steps)
     result["steps_meeting_local_tolerance"] = sum(r["max_after"] <= 1e-8 for r in steps)
     result["steps_meeting_area_tolerance"] = sum(abs(r["area_defect"]) <= 1e-12 for r in steps)
@@ -95,7 +100,7 @@ def write_table(name, rows):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--modes", choices=("on", "global"), nargs="+", default=["on"],
+    parser.add_argument("--modes", choices=("on", "global", "guarded"), nargs="+", default=["guarded"],
                         help="corrected histories to compare with off")
     modes = list(dict.fromkeys(parser.parse_args().modes))
     summary, differences, histories = [], [], []

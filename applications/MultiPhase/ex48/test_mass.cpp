@@ -66,13 +66,23 @@ static void testReconstruction() {
   check(std::abs(area(g,fractions(g,trial))-area(g,target)) <= 1.e-12, "Global control area");
   for (unsigned i = 0; i < g.nodes(); ++i)
     check(trial[i] == star[i]-global.shift, "Nonuniform global shift");
+  auto guarded = star;
+  const auto accepted = inverse.correct(guarded, target, Correction::Guarded);
+  check(accepted.localConverged && !accepted.rolledBack, "Converged update rolled back");
   const auto info = inverse.correct(star, target);
+  check(guarded == star, "Guard changed converged Newton result");
   std::cout << "RB1 manufactured perturbation, max residual " << info.before.maximum
             << " -> " << info.after.maximum << ", iterations " << info.iterations << '\n';
   check(info.before.maximum > 1.e-5 && info.localConverged, "Local Newton solve");
   check(std::abs(area(g, fractions(g, star))-area(g,target)) < 1.e-12, "Corrected area");
   auto incompatible = target;
   incompatible[0] += .001;
+  auto failed = sample(g, [](double x, double y) { return bubble(x,y) + 2.e-5*x*y; });
+  auto reference = failed;
+  inverse.correct(reference, incompatible, Correction::Global);
+  const auto retry = inverse.correct(failed, incompatible, Correction::Guarded);
+  check(retry.iterations && retry.rolledBack && !retry.localConverged, "Missing local rollback");
+  check(failed == reference, "Rollback left a partial local correction");
   const auto fallback = inverse.correct(exact, incompatible);
   check(!fallback.localConverged && fallback.closureSteps > 0, "Incompatible target not reported");
   check(std::abs(area(g, fractions(g, exact))-area(g,incompatible)) < 1.e-12, "Area closure");

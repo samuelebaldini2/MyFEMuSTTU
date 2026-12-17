@@ -13,7 +13,7 @@ static Field sample(Grid g, Function f) {
   Field field(g.nodes());
   for (unsigned j = 0; j <= 2*g.ny; ++j)
     for (unsigned i = 0; i <= 2*g.nx; ++i)
-      field[g.node(i,j)] = f(i*g.h/2., j*g.h/2.);
+      field[g.node(i,j)] = f(i*g.hx/2., j*g.hy/2.);
   return field;
 }
 
@@ -59,8 +59,13 @@ static void testReconstruction() {
   check(std::abs(area(g, target) - std::acos(-1.)/16.) < 1.e-11, "RB1 area");
   auto star = sample(g, [](double x, double y) { return bubble(x,y) + 2.e-5*x*y; });
   auto trial = star;
-  inverse.correct(trial, target, false);
+  inverse.correct(trial, target, Correction::Off);
   check(trial == star, "Disabled correction changed Psi");
+  const auto global = inverse.correct(trial, target, Correction::Global);
+  check(global.iterations == 0 && global.closureSteps > 0, "Global control ran local iterations");
+  check(std::abs(area(g,fractions(g,trial))-area(g,target)) <= 1.e-12, "Global control area");
+  for (unsigned i = 0; i < g.nodes(); ++i)
+    check(trial[i] == star[i]-global.shift, "Nonuniform global shift");
   const auto info = inverse.correct(star, target);
   std::cout << "RB1 manufactured perturbation, max residual " << info.before.maximum
             << " -> " << info.after.maximum << ", iterations " << info.iterations << '\n';
@@ -73,8 +78,7 @@ static void testReconstruction() {
   check(std::abs(area(g, fractions(g, exact))-area(g,incompatible)) < 1.e-12, "Area closure");
 }
 
-static void testFluxes() {
-  const Grid g{8,16,.125};
+static void testFluxes(Grid g) {
   const ColorTransport transport(g);
   auto psi = sample(g,bubble);
   auto c = fractions(g,psi);
@@ -99,7 +103,15 @@ static void testFluxes() {
 
 int main() {
   testCuts();
-  testFluxes();
+  testFluxes({8,16,.125});
+  const Grid rectangle{16,16,1./16.,2./16.};
+  testFluxes(rectangle);
+  const auto target = fractions(rectangle,sample(rectangle,bubble));
+  check(std::abs(area(rectangle,target)-std::acos(-1.)/16.) < 1.e-11, "Rectangular RB area");
+  auto trial = sample(rectangle, [](double x, double y) { return bubble(x,y) - 1.e-6; });
+  Reconstruction(rectangle).correct(trial,target);
+  check(std::abs(area(rectangle,fractions(rectangle,trial))-area(rectangle,target)) < 1.e-12,
+        "Rectangular correction");
   testReconstruction();
   std::cout << "ex48 mass tests passed\n";
 }

@@ -1,4 +1,4 @@
-# ex48 — conservative Q2 rising bubble, test 1
+# ex48 — conservative Q2 rising bubble, tests 1 and 2
 
 This is a 2D experiment based on MultiPhase/ex46 at `63cdf9a`. It keeps
 the Taylor–Hood velocity and two pressure fields, pressure ghost penalties,
@@ -6,7 +6,95 @@ flow field split, and semi-Lagrangian RK4 predictor. The experiment asks how
 closely a continuous Q2 interface can follow an independently conserved
 cell fraction at every step.
 
-## Build and run
+## Full RB1 and RB2 comparison
+
+From the repository root, using an existing FEMuS build directory, run
+
+```sh
+cmake -S . -B build -DBUILD_MULTI_PHASE=ON
+cmake --build build --target MultiPhase_ex48 ex48_mass_test -j 4
+cd build/applications/MultiPhase/ex48
+./ex48_mass_test
+./run_benchmarks.sh
+```
+
+The launcher runs RB1 and RB2 with correction off and on. It writes one
+log and CSV per run and calls `python3 compare_bubbles.py` after all four
+finish. Its default is one MPI rank and no VTK snapshots. To use multiple
+MPI ranks and save snapshots at 30-step intervals, set `NPROC` and
+`PRINT_EVERY` in the environment. The mass step remains on rank zero.
+
+For a single run use, for example,
+
+```sh
+./run_ex48.sh --benchmark rb2 --mass on --print-every 0
+```
+
+For a separate control that uses only a global scalar shift, run
+`INCLUDE_GLOBAL=1 ./run_benchmarks.sh`. This adds two histories named
+`rb1_mass_global.csv` and `rb2_mass_global.csv`. The control projects
+the accepted area onto the same conservative target without trying
+to fit each cell. It uses the sum of the nine cut derivatives to
+initialize the scalar solve. The original `on` path still applies the
+local reconstruction and then closes any remaining global defect.
+To compare saved histories without running FEMuS again, use
+`python3 compare_bubbles.py --modes on global` or select one mode.
+
+The benchmark preset fixes 300 steps over [0,3], Δt = 0.01. It uses
+the full 1 × 2 domain with an 8 × 8 base mesh and five uniform
+refinements. Velocity and pressure use 64 × 64 cells on level 3. The
+Q2 interface and conservative cell fractions use 256 × 256 cells on
+level 5, an offset of two. These are counts of elements. Each velocity
+component has 129 × 129 nodes and the level set has 513 × 513 nodes.
+The cells have different horizontal and vertical sizes. Face fluxes use
+the appropriate normal spacing, the pressure-like projection for the
+color flux uses the inverse squared spacings, and area uses hx times hy.
+All cases use closest-point reinitialization every 30 steps.
+
+| Case | Bubble density | Outer density | Bubble viscosity | Outer viscosity | Surface tension |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RB1 | 100 | 1000 | 1 | 10 | 24.5 |
+| RB2 | 1 | 1000 | 0.1 | 10 | 1.96 |
+
+The two presets use the same initial circle, gravity and boundary
+conditions. The benchmark uses direct Q2 interpolation on the Cartesian
+mesh for the frozen-velocity RK4 stages. For the shape diagnostics the
+precise Q2 phase mask selects cells for the ex46 planar fit. Full cells
+are integrated with tensor Simpson weights. The original ex46 diagnostics
+use a sampled sign test that can miss small cuts. Planar area, perimeter,
+circularity and the phase averages are therefore sensitive to the cut
+selection. They are distinct from the area obtained by integrating the
+positive Q2 region. Small overshoots of planar circularity above one
+can occur.
+
+The four `rb1_mass_{off,on}.csv` and `rb2_mass_{off,on}.csv` histories
+contain 301 rows each. Re-running a configuration replaces its files.
+The comparison script checks for missing steps and nonfinite values,
+then produces three tables.
+
+- `rb_summary.csv` contains terminal values, extrema with their times,
+  tolerance counts, Newton and fallback counts, and elapsed times.
+  The two velocity windows split at t = 1.5. A window maximum can be
+  an endpoint, so it need not be a distinct local peak.
+- `rb_timeseries.csv` combines all samples and adds signed relative
+  area drift, bubble mass per unit depth, and the difference between
+  the accepted area and the conservative target.
+- `rb_differences.csv` gives the final signed difference (corrected minus off),
+  maximum absolute difference with its time, and RMS difference over
+  steps 1 through 300 for each numeric diagnostic.
+
+`time` is the accepted interface time. The velocity is frozen at the
+midpoint of the step, recorded in `velocity_time`. The last velocity is
+sampled at 2.995 on the final geometry at 3. No extra velocity solve is
+performed. The initial velocity is zero. `step_seconds` includes the
+flow solve, reinitialization when scheduled, transport and diagnostics
+up to CSV output. `seconds` measures color transport, correction and
+publication of the fields. Both modes transport the fractions independently
+on their own evolving interfaces. The correction-off case still measures
+its local discrepancies. A small global defect does not imply small
+local errors. Inspect the closure and local tolerance counts together.
+
+## Original small RB1 smoke test
 
 Use an existing FEMuS build configured with `BUILD_MULTI_PHASE=ON`.
 From the repository root, with the build directory named `build`, run
@@ -33,13 +121,13 @@ the same correction setting.
 | `--stop-after-step` | 0 | Stop early while keeping the original step size, or use 0 for the full run |
 | `--print-every` | 30 | VTK interval in steps, or 0 to disable |
 | `--reinit-every` | 30 | Closest-point reinitialization interval in steps, or 0 to disable |
-| `--mass` | on | With `off`, continue tracking the conservative fraction and leave the transported interface unchanged |
+| `--mass` | on | Use `off` to leave the interface unchanged after advection, or `global` for scalar closure only. All three modes transport the conservative fractions |
 
 The full RB1 box is [0,1] × [0,2]. The initial radius is 0.25, the center
 is (0.5, 0.5), and the area is π/16. The shared RB1 configuration supplies
 densities 100 and 1000, viscosities 1 and 10, surface tension 24.5 and
 vertical gravity −0.98. The sides allow slip and the ends are no-slip.
-The three uniform meshes have 8 × 16, 16 × 32 and 32 × 64 QUAD9 cells.
+In the original smoke test, the three uniform meshes have 8 × 16, 16 × 32 and 32 × 64 QUAD9 cells.
 Flow is solved through level 1 and the interface lives on level 2.
 
 ## One step
@@ -67,7 +155,7 @@ Flow is solved through level 1 and the interface lives on level 2.
 
 ## Reconstruction and integration
 
-In FEMuS the RB1 bubble is the **positive** phase. With predictor ψ* and
+In FEMuS the rising bubble is the **positive** phase. With predictor ψ* and
 correction q, a cell residual is the fraction of ψ* − q > 0 minus `Ccons`.
 Its derivative in direction Nᵢ is the negative integral of Nᵢ/|∇ψ| along
 the cut divided by the cell area. On the affine unit-square map this is
@@ -97,7 +185,7 @@ A pure cell with no interface derivative still contributes to the errors.
 If the local solve stalls or exhausts its budget with an outstanding area
 defect, a safeguarded scalar shift attempts to close that defect. The CSV
 reports this separately and remeasures the local errors after the shift.
-A failed global closure raises an error.
+A failed global closure raises an error. For `global`, `closure_steps` counts the scalar trials and `iterations` is always zero.
 
 ## Reading the results
 
@@ -113,7 +201,7 @@ CSV. The velocity is the staggered velocity used for that transport step.
 | `max_before`, `max_after` | Largest absolute cell fraction error, including inactive cells |
 | `local_converged` | Local tolerance reached with correction enabled, or the initial state |
 | `iterations`, `backtracks`, `closure_steps`, `shift`, `max_q` | Accepted Newton updates, rejected trials, scalar trials, scalar shift and maximum nodal change |
-| `substeps`, `seconds` | Color substeps and elapsed mass-step time including MPI transfers |
+| `substeps`, `seconds` | Color substeps and elapsed mass-step time including field publication |
 | `planar_area`, `center_y`, `mean_v`, `circularity` | Existing planar diagnostics from ex46, with a different area approximation |
 
 Use `area_drift` for mass conservation and `max_after` to check local
@@ -123,17 +211,17 @@ agreement. The planar diagnostic can differ from π/16 even at step zero.
 
 The fixed Cartesian hierarchy avoids remapping the conserved fractions.
 The mass algorithm gathers owned DOFs on rank zero and broadcasts accepted
-fields. This is intended for small RB1 experiments. Dynamic AMR, 3D,
+fields. This is intended for two-dimensional experiments. Dynamic AMR, 3D,
 distributed reconstruction and restart of the additional field remain
 outside this prototype. `FlowAssembly.hpp` is an application-local copy
 of the ex46 assembly so changes to ex46 need separate review here.
 
 The standalone test covers the circle, a hidden positive strip, all nine
 Jacobian entries in both integration directions, stationary and moving
-fluxes, subcycling, local reconstruction, the disabled path and an
+fluxes, subcycling, local reconstruction, the disabled path, a uniform scalar shift and an
 incompatible target that exercises global closure.
 
-## Short validation run
+## Original small-grid validation run
 
 With one MPI rank, Δt = 0.001 and reinitialization every 30 steps,
 the first 100 steps reached t = 0.1. The peak absolute Q2 area drift
@@ -143,8 +231,9 @@ one Newton update, four with two and one with three. No scalar shift
 was needed. A separate two-rank run completed six steps with
 reinitialization every three steps.
 
-These are short checks of the coupling and mass accounting. Accuracy
-and convergence over the full rise to t = 3 remain to be tested.
+These are short checks of the coupling and mass accounting. For the full
+rise use the benchmark preset above. A single resolution cannot
+establish convergence under refinement.
 The test build used GCC 14 and PETSc 3.22 with local compiler aliases
 for the older GMRES refinement API in the parent library. No PETSc
 compatibility changes are part of ex48.

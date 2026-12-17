@@ -6,11 +6,13 @@ namespace ex48 {
 
 struct Options {
   unsigned steps = 3000, stop = 0, printEvery = 30, reinitEvery = 30;
-  bool correct = true;
+  Correction correction = Correction::Local;
+  std::string benchmark;
 
   Options(int& argc, char** argv) {
     // Leave only PETSc/MPI arguments for FemusInit.
     int keep = 1;
+    bool explicitSteps = false;
     for (int i = 1; i < argc; ++i) {
       const std::string option = argv[i];
       if (option.compare(0,2,"--") != 0) {
@@ -19,16 +21,23 @@ struct Options {
       }
       if (++i == argc) throw std::invalid_argument("Missing value for " + option);
       const std::string value = argv[i];
+      if (option == "--benchmark") {
+        if (value != "rb1" && value != "rb2") throw std::invalid_argument("Use --benchmark rb1|rb2");
+        benchmark = value;
+        continue;
+      }
       if (option == "--mass") {
-        if (value != "on" && value != "off") throw std::invalid_argument("Use --mass on|off");
-        correct = value == "on";
+        if (value == "on") correction = Correction::Local;
+        else if (value == "off") correction = Correction::Off;
+        else if (value == "global") correction = Correction::Global;
+        else throw std::invalid_argument("Use --mass on|off|global");
         continue;
       }
       if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos ||
           std::stoul(value) >= std::numeric_limits<unsigned>::max())
         throw std::invalid_argument("Expected nonnegative integer for " + option);
       const unsigned n = std::stoul(value);
-      if (option == "--nsteps") steps = n;
+      if (option == "--nsteps") { steps = n; explicitSteps = true; }
       else if (option == "--stop-after-step") stop = n;
       else if (option == "--print-every") printEvery = n;
       else if (option == "--reinit-every") reinitEvery = n;
@@ -36,6 +45,11 @@ struct Options {
     }
     argc = keep;
     argv[argc] = nullptr;
+    if (!benchmark.empty()) {
+      if (explicitSteps && steps != 300)
+        throw std::invalid_argument("Benchmark requires 300 steps. Use --stop-after-step for a shorter check.");
+      steps = 300;
+    }
     if (!stop) stop = steps;
     if (!steps || stop > steps) throw std::invalid_argument("Require 0 < stop <= nsteps");
   }
@@ -57,7 +71,13 @@ inline void reinitialize(MultiLevelSolution& fields, BBoxToIel& bbox, const Simu
 }
 
 inline void runRisingBubble(const Options& options) {
-  const auto cfg = GetSimulationConfig(SimulationCase::RB1, 2, false, false);
+  const auto simulation = options.benchmark == "rb2" ? SimulationCase::RB2 : SimulationCase::RB1;
+  auto cfg = GetSimulationConfig(simulation, 2, false, false);
+  if (!options.benchmark.empty()) {
+    levelC = 3;
+    levelF = levelC + 2;
+    cfg.n[0] = cfg.n[1] = 8;
+  }
   const double dt = cfg.period / options.steps;
   MultiLevelMesh mesh;
   buildGrid(mesh, cfg);
@@ -66,22 +86,26 @@ inline void runRisingBubble(const Options& options) {
   addFields(fields, true);
   InitLevelSet(fields, "Psi", Psi(cfg.psi));
   const double hC = GetMaxElementH(mesh.GetLevel(levelC), levelC);
-  MassStep mass(fields, cfg, options.correct);
+  MassStep mass(fields, cfg, options.correction, options.benchmark);
   VTKWriter vtk(&fields);
-  const std::string output = options.correct ? "output_on" : "output_off";
-  mass.advance(0, dt, options.correct, cfg);
+  const auto prefix = options.benchmark.empty() ? std::string() : options.benchmark + "_";
+  const std::string output = prefix + "output_" + modeName(options.correction);
+  mass.advance(0, dt, cfg);
   if (options.printEvery) vtk.Write(levelF, output, "biquadratic", {"All"}, 0);
 
   for (unsigned step = 1; step <= options.stop; ++step) {
+    const double start = MPI_Wtime();
     solveFlow(fields, cfg, step, dt, hC);
-    if (options.reinitEvery && step % options.reinitEvery == 0)
+    const double flow = MPI_Wtime()-start;
+    if (options.reinitEvery && step % options.reinitEvery == 0) {
+      refreshGeometry(fields);
       reinitialize(fields, bbox, cfg);
+    }
 
-    // On the fixed grid ProjectSolution interpolates all departures
-    // before writing the destination, so Psi can be updated in place.
-    ProjectSolution(fields, fields, bbox, cfg.x_min, cfg.x_max, {"Psi"}, levelF, levelF,
-                    velocity, levelC, Boundary(), -dt, step*dt, cfg.period);
-    mass.advance(step, dt, options.correct, cfg);
+    if (options.benchmark.empty())
+      ProjectSolution(fields, fields, bbox, cfg.x_min, cfg.x_max, {"Psi"}, levelF, levelF,
+                      velocity, levelC, Boundary(), -dt, step*dt, cfg.period);
+    mass.advance(step, dt, cfg, start, flow);
     if (options.printEvery && (step % options.printEvery == 0 || step == options.stop))
       vtk.Write(levelF, output, "biquadratic", {"All"}, step);
   }

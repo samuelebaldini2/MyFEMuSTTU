@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Run from the build directory. Each case uses the same time and mesh settings.
+set -euo pipefail
+cd "$(dirname "$0")"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}" OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
+modes=(on)
+if [[ "${INCLUDE_GLOBAL:-0}" == 1 ]]; then modes+=(global); fi
+for case_name in rb1 rb2; do
+  for mode in off "${modes[@]}"; do
+    label="${case_name}_mass_${mode}"
+    printf 'Running %s on %s MPI rank(s)\n' "$label" "${NPROC:-1}"
+    ./run_ex48.sh --benchmark "$case_name" --mass "$mode" \
+      --reinit-every 30 --print-every "${PRINT_EVERY:-0}" > "$label.log" 2>&1 || {
+        tail -n 25 "$label.log" >&2
+        exit 1
+      }
+    tail -n 1 "$label.csv"
+  done
+done
+python3 compare_bubbles.py --modes "${modes[@]}"

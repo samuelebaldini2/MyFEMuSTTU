@@ -14,7 +14,10 @@ using Nodes = std::array<unsigned, 9>;
 
 struct Grid {
   unsigned nx, ny;
-  double h;
+  double hx, hy;
+  Grid(unsigned x, unsigned y, double dx, double dy) : nx(x), ny(y), hx(dx), hy(dy) {}
+  Grid(unsigned x, unsigned y, double h) : Grid(x,y,h,h) {}
+  double cellArea() const { return hx*hy; }
 
   unsigned cells() const { return nx * ny; }
   unsigned nodes() const { return (2*nx + 1) * (2*ny + 1); }
@@ -52,7 +55,7 @@ inline int strictPhase(const Field& psi, const std::array<unsigned, N>& ids) {
   return 0;
 }
 
-// psi is positive inside RB1. The affine map's determinant divides out
+// psi is positive inside both bubbles. The affine map's determinant divides out
 // of both the fraction and its derivative with respect to q in psi* - q.
 inline Cut integrate(const Field& psi, const Nodes& ids, bool linearize) {
   using namespace FELevelSetMoments;

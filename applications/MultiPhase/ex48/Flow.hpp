@@ -4,8 +4,8 @@
 
 namespace ex48 {
 
-// Fixed dual grid. The two flow levels match input/FS_solver.options.
-constexpr unsigned levelC = 1, levelF = 2;
+// Preserve the original smoke test. The benchmark uses levels 3 and 5.
+unsigned levelC = 1, levelF = 2;
 const std::vector<std::string> velocity = {"U", "V"};
 const std::vector<std::string> pressure = {"P1", "P2"};
 
@@ -135,7 +135,6 @@ inline void solveFlow(MultiLevelSolution& state, const SimulationConfig& cfg,
   copyFields(flow, state, pressure);
   EnforceRK4VelocityBoundary(state, velocity, levelC, cfg.x_min, cfg.x_max);
   ProlongVelocityAndPressureToFineLevel(state, velocity, pressure, levelC);
-  refreshGeometry(state);
 }
 
 } // namespace ex48

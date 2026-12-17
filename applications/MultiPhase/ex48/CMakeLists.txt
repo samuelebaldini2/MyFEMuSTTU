@@ -17,5 +17,8 @@ endif()
 
 configure_file(run_ex48.sh run_ex48.sh COPYONLY)
 configure_file(check_rb1.py check_rb1.py COPYONLY)
+configure_file(run_benchmarks.sh run_benchmarks.sh COPYONLY)
+configure_file(compare_bubbles.py compare_bubbles.py COPYONLY)
+configure_file(input/benchmark.options input/benchmark.options COPYONLY)
 add_executable(ex48_mass_test EXCLUDE_FROM_ALL test_mass.cpp)
 target_link_libraries(ex48_mass_test PRIVATE Eigen3::Eigen)

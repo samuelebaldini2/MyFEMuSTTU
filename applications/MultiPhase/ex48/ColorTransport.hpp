@@ -5,7 +5,7 @@
 
 namespace ex48 {
 
-// Fluxes below are integrated over dt and divided by h^2. A positive
+// Fluxes below are integrated over dt and divided by hx*hy. A positive
 // flux moves phase from cell a to its right or upper neighbor b.
 class ColorTransport {
   struct Face {
@@ -40,6 +40,8 @@ class ColorTransport {
     return sum;
   }
 
+  double spacing(const Face& f) const { return f.horizontal ? grid.hy : grid.hx; }
+
   // Taylor-Hood is only weakly solenoidal. Project interior face means
   // to zero cell divergence, keeping the impermeable boundary fixed.
   std::vector<Flux> fluxes(const Field& u, const Field& v, const Field& oldPsi,
@@ -48,8 +50,8 @@ class ColorTransport {
     for (const Face& f : faces) {
       const auto& w = f.horizontal ? v : u;
       const double mean = (w[f.first] + 4*w[f.middle] + w[f.last])/6.;
-      div[f.a] += mean;
-      div[f.b] -= mean;
+      div[f.a] += mean/spacing(f);
+      div[f.b] -= mean/spacing(f);
     }
     const Eigen::VectorXd p = poisson.solve(div);
     if (!p.allFinite()) throw std::runtime_error("Nonfinite face flux projection");
@@ -57,10 +59,10 @@ class ColorTransport {
     result.reserve(faces.size());
     for (const Face& f : faces) {
       const auto& w = f.horizontal ? v : u;
-      const double shift = p[f.b] - p[f.a];
+      const double shift = (p[f.b] - p[f.a])/spacing(f);
       const double l = w[f.first]+shift, m = w[f.middle]+shift, r = w[f.last]+shift;
       const double phase = .5*(aperture(f, oldPsi, l,m,r) + aperture(f, predicted, l,m,r));
-      result.push_back({dt/grid.h * (l+4*m+r)/6., dt/grid.h * phase});
+      result.push_back({dt/spacing(f) * (l+4*m+r)/6., dt/spacing(f) * phase});
     }
     return result;
   }
@@ -109,12 +111,13 @@ public:
     }
     std::vector<Eigen::Triplet<double>> entries;
     for (const Face& f : faces) {
-      entries.emplace_back(f.a, f.a, 1.);
-      entries.emplace_back(f.b, f.b, 1.);
-      entries.emplace_back(f.a, f.b, -1.);
-      entries.emplace_back(f.b, f.a, -1.);
+      const double weight = 1./(spacing(f)*spacing(f));
+      entries.emplace_back(f.a, f.a, weight);
+      entries.emplace_back(f.b, f.b, weight);
+      entries.emplace_back(f.a, f.b, -weight);
+      entries.emplace_back(f.b, f.a, -weight);
     }
-    entries.emplace_back(0, 0, 1.); // fix the constant mode
+    entries.emplace_back(0, 0, 1./(g.hx*g.hx)); // fix the constant mode
     Eigen::SparseMatrix<double> laplacian(g.cells(), g.cells());
     laplacian.setFromTriplets(entries.begin(), entries.end());
     poisson.compute(laplacian);

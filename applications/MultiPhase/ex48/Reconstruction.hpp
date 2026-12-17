@@ -7,7 +7,7 @@
 namespace ex48 {
 
 inline double area(Grid grid, const Field& c) {
-  return double(std::accumulate(c.begin(), c.end(), 0.L)*grid.h*grid.h);
+  return double(std::accumulate(c.begin(), c.end(), 0.L)*grid.cellArea());
 }
 
 inline Field fractions(Grid grid, const Field& psi) {
@@ -26,7 +26,7 @@ inline Error measure(Grid g, const Field& color, const Field& target) {
   e.total = area(g, color);
   for (unsigned k = 0; k < g.cells(); ++k) {
     const double r = std::abs(color[k] - target[k]);
-    e.l1 += g.h*g.h*r;
+    e.l1 += g.cellArea()*r;
     e.maximum = std::max(e.maximum, r);
     e.squared += r*r;
   }
@@ -39,6 +39,12 @@ struct Report {
   double shift = 0., maxChange = 0.;
   bool localConverged = false;
 };
+
+enum class Correction { Off, Local, Global };
+
+inline const char* modeName(Correction mode) {
+  return mode == Correction::Off ? "off" : mode == Correction::Global ? "global" : "on";
+}
 
 class Reconstruction {
   static constexpr double localTolerance = 1.e-8;
@@ -61,7 +67,7 @@ class Reconstruction {
       double norm = 0., b = target[k] - cut.fraction;
       for (unsigned i = 0; i < 9; ++i) {
         const double derivative = cut.jacobian[i];
-        slope += derivative*grid.h*grid.h;
+        slope += derivative*grid.cellArea();
         b += derivative*(predictor[ids[i]] - current[ids[i]]);
         const double a = derivative*inverseSqrtMass[ids[i]];
         norm += a*a;
@@ -134,20 +140,28 @@ public:
       for (unsigned i = 0; i < 9; ++i) {
         const double wx = ref[i][0] == .5L ? 4. : 1.;
         const double wy = ref[i][1] == .5L ? 4. : 1.;
-        inverseSqrtMass[ids[i]] += wx*wy*g.h*g.h/36.;
+        inverseSqrtMass[ids[i]] += wx*wy*g.cellArea()/36.;
       }
     }
     for (double& weight : inverseSqrtMass) weight = 1./std::sqrt(weight);
   }
 
-  Report correct(Field& psi, const Field& target, bool enabled = true) const {
+  Report correct(Field& psi, const Field& target, Correction mode = Correction::Local) const {
     Report report;
     report.before = report.after = measure(grid, fractions(grid, psi), target);
-    if (!enabled) return report;
+    if (mode == Correction::Off) return report;
     const Field predictor = psi;
     Field next, trial(psi.size());
     double slope = 0.;
-    for (unsigned step = 0; step < 6; ++step) {
+    if (mode == Correction::Global) {
+      // A constant shift is the sum of all nodal directions by partition
+      // of unity. Only the scalar area constraint is active in this control.
+      for (unsigned k = 0; k < grid.cells(); ++k) {
+        const auto cut = integrate(psi, grid.element(k), true);
+        for (double d : cut.jacobian) slope += d*grid.cellArea();
+      }
+    }
+    for (unsigned step = 0; mode == Correction::Local && step < 6; ++step) {
       if (report.after.maximum <= localTolerance &&
           std::abs(report.after.total - area(grid,target)) <= areaTolerance) break;
       if (!candidate(predictor, psi, target, next, slope)) break;

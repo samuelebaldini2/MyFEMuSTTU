@@ -54,8 +54,9 @@ requires a complete history for each selected case and mode.
 **Reproducing the original local method.** Use `--mass on` with
 `run_ex48.sh` to investigate it separately. In the 64 × 64 RB1 test
 with one MPI rank, the original method advanced through step 109.
-At step 110 the RK4 departure left the domain after severe interface
-distortion. The launcher defaults to `guarded` for the full suite.
+The corresponding RB2 run advanced through step 293. RK4 departure
+points left the domain on the following steps in both runs.
+The launcher defaults to `guarded` for the full suite.
 Supplying `on` explicitly to `run_benchmarks.sh` reproduces the original
 experiment and can interrupt the suite. A direct run without a mass
 option still uses the original method for backward compatibility.
@@ -113,6 +114,36 @@ publication of the fields. Both modes transport the fractions independently
 on their own evolving interfaces. The correction-off case still measures
 its local discrepancies. A small global defect does not imply small
 local errors. Inspect the closure and local tolerance counts together.
+
+## Measured results on the uniform hierarchy
+
+Each complete run used one MPI rank, Δt = 0.01 and reinitialization
+every 30 steps. The following measurements come from the benchmark
+code at `e28b28f`. The peak drift is the largest absolute Q2 area
+change from step zero. The other three columns use planar diagnostics.
+
+| Case | Correction | Peak area drift | Final vertical center | Peak rise speed | Minimum circularity |
+| --- | --- | ---: | ---: | ---: | ---: |
+| RB1 | off | 8.56708e-6 | 1.0808739 | 0.2407286 | 0.8999712 |
+| RB1 | guarded | 7.96557e-13 | 1.0808691 | 0.2407268 | 0.8999592 |
+| RB1 | global | 7.96557e-13 | 1.0808691 | 0.2407268 | 0.8999592 |
+| RB2 | off | 1.36108e-4 | 1.1255597 | 0.2490405 | 0.4882500 |
+| RB2 | guarded | 9.48019e-13 | 1.1256743 | 0.2490392 | 0.4882189 |
+| RB2 | global | 9.47992e-13 | 1.1256744 | 0.2490393 | 0.4882190 |
+
+The guarded method kept only the first local update in RB1 and the
+first two in RB2. It discarded the local fit and applied a scalar shift
+on the remaining 299 and 298 steps. The largest accepted cell fraction
+errors reached 0.318 and 0.991 respectively. A scalar shift alone gave
+essentially the same area control at lower cost. The results show that
+the local reconstruction still needs work at this resolution and time
+step. These paired tests do not establish trajectory accuracy.
+
+For the original `on` runs, the last accepted circularities were 0.221
+at t = 1.09 in RB1 and 0.228 at t = 2.93 in RB2. The corresponding
+uncorrected values were 0.959 and 0.496. The original RB2 log also
+reported four cut quadrature tolerance warnings. Neither incomplete
+history is used in the full-interval table.
 
 ## Original small RB1 smoke test
 

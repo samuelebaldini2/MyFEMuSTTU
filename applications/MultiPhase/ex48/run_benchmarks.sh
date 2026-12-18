@@ -8,8 +8,8 @@ modes=("${@:-global}")
 if (( $# == 0 )) && [[ "${INCLUDE_GLOBAL:-0}" == 1 ]]; then modes+=(guarded); fi
 for mode in "${modes[@]}"; do
   case "$mode" in
-    on|guarded|global) ;;
-    *) echo "Use ./run_benchmarks.sh [on] [guarded] [global]" >&2; exit 1 ;;
+    on|guarded|global|weighted) ;;
+    *) echo "Use ./run_benchmarks.sh [on] [guarded] [global] [weighted]" >&2; exit 1 ;;
   esac
 done
 for case_name in rb1 rb2; do
@@ -17,7 +17,8 @@ for case_name in rb1 rb2; do
     label="${case_name}_mass_${mode}"
     printf 'Running %s on %s MPI rank(s)\n' "$label" "${NPROC:-1}"
     ./run_ex48.sh --benchmark "$case_name" --mass "$mode" \
-      --reinit-every 30 --print-every "${PRINT_EVERY:-0}" > "$label.log" 2>&1 || {
+      --reinit-every 30 --print-every "${PRINT_EVERY:-0}" \
+      --profile-every "${PROFILE_EVERY:-0}" --audit-weighted "${AUDIT_WEIGHTED:-0}" > "$label.log" 2>&1 || {
         tail -n 25 "$label.log" >&2
         exit 1
       }

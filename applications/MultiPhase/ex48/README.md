@@ -60,7 +60,7 @@ selection. They are distinct from the area obtained by integrating the
 positive Q2 region. Small overshoots of planar circularity above one
 can occur.
 
-The four `rb1_mass_{off,global}.csv` and `rb2_mass_{off,global}.csv` histories
+The four default `rb1_mass_{off,global}.csv` and `rb2_mass_{off,global}.csv` histories
 contain 301 rows each. Re-running a configuration replaces its files.
 The comparison script checks for missing steps and nonfinite values,
 then produces three tables.
@@ -83,9 +83,97 @@ performed. The initial velocity is zero. `step_seconds` includes the
 flow solve, reinitialization when scheduled, transport and diagnostics
 up to CSV output. `seconds` measures the area calculation, correction and
 field publication. It includes color transport only when a local method
-was selected. Residuals against per-cell targets exist only in those
-runs. Combined tables leave unavailable values empty and differences
+was selected. Weighted runs record separate velocity-cell balances. Combined tables leave unavailable values empty and differences
 are computed only for metrics present in both histories.
+
+## Weighted correction with space–time phase fluxes
+
+Run the standard RB pair and both controls with
+
+```sh
+PROFILE_EVERY=30 AUDIT_WEIGHTED=1 ./run_benchmarks.sh global weighted
+```
+
+The two optional variables default to zero. A single case can be run with
+`./run_ex48.sh --benchmark rb2 --mass weighted --profile-every 30 --audit-weighted 1 --print-every 0`.
+Use the usual `--reinit-every 30` schedule for the comparison script.
+The standalone mass test also exercises a face first covered halfway
+through a step, a hidden crossing, a full phase, reversible translation,
+opposite-signed errors, scalar closure, and a stationary step after reinitialization.
+
+### What changes in a step
+
+The new mode uses one phase-area target per **velocity** element. On the
+benchmark grid this sums the positive areas of 4 × 4 fine Q2 elements.
+The starting color is the last accepted area divided by the patch area.
+The implementation works in physical area units throughout. It remeasures
+the accepted geometry after each operation, so a failed local match is
+never carried forward as an independent color field.
+
+1. Solve the original flow problem. On scheduled reinitialization steps,
+   measure the area change against the accepted geometry at the same time.
+   Correct immediately, before RK4. This stage uses no velocity or flux.
+2. Advect the level set with the original velocity. On each coarse
+   interior face, compute one transfer and add it to the two neighbors
+   with opposite signs. The boundary flux is zero. The normal velocity
+   used for this transfer receives a constant offset per coarse face.
+   The graph Poisson projection in `FaceFluxes.hpp` balances full-face
+   means on the velocity grid. It leaves the flow and characteristics
+   unchanged. The factorization is reused.
+3. For each fine edge on a coarse face, `SpaceTimeFlux.hpp` uses the two
+   end traces and a half-step backward characteristic trace to build a
+   Q2 polynomial in normalized edge position s and time. Integrate the
+   quadratic normal velocity a + bs + cs² over the positive region of
+   this polynomial, scaled by the edge length and time step. This needs
+   only H00, H10 and H20. It is an adaptation of the moving face coverage
+   idea of [Roenby et al.](https://doi.org/10.1098/rsos.160405).
+4. Set e to the expected patch area minus the actual predictor area.
+   The expected area is the previous area minus net outward transport
+   for advection, or simply the previous area for reinitialization.
+   Define S as the positive patch integral of delta(Psi), including the
+   inverse gradient from the coarea formula.
+5. At each fine node, add sum(w e) / (sum(w S) + epsilon) to Psi, with
+   unit gain. The weights are tensor products of centered cubic B-splines
+   supported within two velocity elements per direction. Epsilon is 5%
+   of the mean positive patch sensitivity. With no interface support,
+   use zero increment. Positive e expands the bubble. This smoothing
+   avoids dividing by the sensitivity of an individual tiny cut.
+6. Close the remaining global error with the existing constant shift to
+   the initial Q2 area. Only the scalar shift is iterated. Remeasure the
+   final patch areas and use them as the starting geometry next time.
+
+The local targets are estimates. Time interpolation and the difference
+between projected flux velocities and unprojected characteristics can
+produce errors. The transport is conservative in the sum but does not
+guarantee bounded patch fractions. The code measures excess area beyond
+either bound without clipping it. The global solve ensures the total area
+constraint. Smoothing leaves a measurable local residual.
+
+### Weighted diagnostics
+
+- `*_mass_weighted.csv` follows the global schema. The predictor,
+  shift, maximum change and closure count refer to advection. The mass
+  timer includes both stages, optional audit work and publication.
+- `*_balance_weighted.csv` has 300 advection and 10 reinitialization
+  records for a full benchmark. Reinitialization at step n is at
+  (n−1) dt. Area columns track the starting state, transported target,
+  raw geometry, spatially adjusted geometry and final accepted geometry.
+  L1 means sum of absolute area residuals over patches. Max denotes the
+  largest absolute patch residual. Outside capacity sums the area of
+  target undershoots and overshoots.
+- `--audit-weighted 1` adds a scalar-only comparison from the exact same
+  raw geometry at each stage. It also recomputes advection with two
+  half-length time slabs using additional quarter-step traces. The L1
+  change in targets measures sensitivity to time interpolation. Neither
+  check changes the state. Audit work increases the reported cost.
+- `--profile-every N` saves `*_profiles_MODE.csv` every N steps including
+  step zero. Each row gives the cell indices and the nine fine nodal Psi
+  values with x varying fastest. Cells with a strict sign certificate are
+  omitted. Weighted runs also export `*_patches_weighted.csv` with velocity
+  element indices and nontrivial target, raw and accepted area triples.
+- `compare_bubbles.py --modes global weighted` verifies the two balance
+  stages and generates `rb_balance_summary.csv` and
+  `rb_weighted_vs_global.csv` alongside the usual three tables.
 
 ## Scalar correction for a closed bubble
 
@@ -162,7 +250,7 @@ the same correction setting.
 | `--stop-after-step` | 0 | Stop early while keeping the original step size, or use 0 for the full run |
 | `--print-every` | 30 | VTK interval in steps, or 0 to disable |
 | `--reinit-every` | 30 | Closest-point reinitialization interval in steps, or 0 to disable |
-| `--mass` | global | `off` for advection alone, `global` for area control, `guarded` or `on` for the legacy local methods |
+| `--mass` | global | `off` for advection alone, `global` for area control, `weighted` for patch correction plus global closure, `guarded` or `on` for the legacy local methods |
 
 The full RB1 box is [0,1] × [0,2]. The initial radius is 0.25, the center
 is (0.5, 0.5), and the area is π/16. The shared RB1 configuration supplies

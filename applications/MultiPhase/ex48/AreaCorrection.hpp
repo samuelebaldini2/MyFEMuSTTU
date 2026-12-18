@@ -17,11 +17,12 @@ struct Report {
   bool localConverged = false, rolledBack = false;
 };
 
-enum class Correction { Off, Local, Global, Guarded };
+enum class Correction { Off, Local, Global, Guarded, Weighted };
 
 inline const char* modeName(Correction mode) {
   if (mode == Correction::Off) return "off";
   if (mode == Correction::Global) return "global";
+  if (mode == Correction::Weighted) return "weighted";
   if (mode == Correction::Guarded) return "guarded";
   return "on";
 }
@@ -84,7 +85,7 @@ inline void closeArea(Grid grid, Field& psi, double wanted, double slope, Report
 }
 
 inline Report correctArea(Grid grid, Field& psi, double initial, Correction mode) {
-  if (needsColor(mode)) throw std::invalid_argument("Expected global or off");
+  if (mode != Correction::Global && mode != Correction::Off) throw std::invalid_argument("Expected global or off");
   Report report;
   const auto predictor = integrateArea(grid, psi, mode == Correction::Global);
   report.before.total = report.after.total = predictor.area;

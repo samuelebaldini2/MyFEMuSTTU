@@ -5,7 +5,8 @@
 namespace ex48 {
 
 struct Options {
-  unsigned steps = 3000, stop = 0, printEvery = 30, reinitEvery = 30;
+  unsigned steps = 3000, stop = 0, printEvery = 30, reinitEvery = 30, profileEvery = 0;
+  bool auditWeighted = false;
   Correction correction = Correction::Global;
   std::string benchmark;
 
@@ -30,8 +31,9 @@ struct Options {
         if (value == "on") correction = Correction::Local;
         else if (value == "off") correction = Correction::Off;
         else if (value == "global") correction = Correction::Global;
+        else if (value == "weighted") correction = Correction::Weighted;
         else if (value == "guarded") correction = Correction::Guarded;
-        else throw std::invalid_argument("Use --mass on|off|global|guarded");
+        else throw std::invalid_argument("Use --mass on|off|global|weighted|guarded");
         continue;
       }
       if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos ||
@@ -41,6 +43,8 @@ struct Options {
       if (option == "--nsteps") { steps = n; explicitSteps = true; }
       else if (option == "--stop-after-step") stop = n;
       else if (option == "--print-every") printEvery = n;
+      else if (option == "--audit-weighted" && n <= 1) auditWeighted = n;
+      else if (option == "--profile-every") profileEvery = n;
       else if (option == "--reinit-every") reinitEvery = n;
       else throw std::invalid_argument("Unknown option " + option);
     }
@@ -87,7 +91,8 @@ inline void runRisingBubble(const Options& options) {
   addFields(fields, needsColor(options.correction));
   InitLevelSet(fields, "Psi", Psi(cfg.psi));
   const double hC = GetMaxElementH(mesh.GetLevel(levelC), levelC);
-  MassStep mass(fields, cfg, options.correction, options.benchmark);
+  MassStep mass(fields, cfg, options.correction, options.benchmark,
+                options.profileEvery, options.auditWeighted);
   VTKWriter vtk(&fields);
   const auto prefix = options.benchmark.empty() ? std::string() : options.benchmark + "_";
   const std::string output = prefix + "output_" + modeName(options.correction);
@@ -101,6 +106,7 @@ inline void runRisingBubble(const Options& options) {
     if (options.reinitEvery && step % options.reinitEvery == 0) {
       refreshGeometry(fields);
       reinitialize(fields, bbox, cfg);
+      mass.afterReinit(step, dt);
     }
 
     if (options.benchmark.empty())

@@ -17,6 +17,11 @@ struct Grid {
   double hx, hy;
   Grid(unsigned x, unsigned y, double dx, double dy) : nx(x), ny(y), hx(dx), hy(dy) {}
   Grid(unsigned x, unsigned y, double h) : Grid(x,y,h,h) {}
+  Grid coarsen(unsigned ratio) const {
+    if (!ratio || nx % ratio || ny % ratio)
+      throw std::invalid_argument("Nonconforming face grid");
+    return {nx/ratio, ny/ratio, hx*ratio, hy*ratio};
+  }
   double cellArea() const { return hx*hy; }
 
   unsigned cells() const { return nx * ny; }

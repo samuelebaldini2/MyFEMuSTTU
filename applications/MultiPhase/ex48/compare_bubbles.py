@@ -50,7 +50,7 @@ def read_history(name):
             raise ValueError(f"Inconsistent circularity in {name} at step {step}")
         row["area_relative"] = row["area_drift"]/row["area_initial"]
         row["area_defect"] = row["area_final"] - row["area_target"]
-        if name.endswith("_global.csv") and abs(row["area_defect"]) > 1e-12:
+        if name.endswith(("_global.csv", "_weighted.csv")) and abs(row["area_defect"]) > 1e-12:
             raise ValueError(f"Global area tolerance exceeded in {name} at step {step}")
         density = 100 if name.startswith("rb1") else 1
         row["mass_bubble"] = density*row["area_final"]
@@ -71,6 +71,10 @@ def summarize(rows, enabled):
                 "max_after", "l1_after", "max_before", "l1_before", "max_q", "shift"):
         if key in end:
             result["peak_abs_" + key] = max(abs(r[key]) for r in steps)
+    for label, fn in (("loss", min), ("gain", max)):
+        extreme = fn(rows, key=lambda r: r["area_drift"])
+        result["peak_area_" + label] = abs(extreme["area_drift"])
+        result["time_peak_area_" + label] = extreme["time"]
     result["peak_x_offset"] = max(abs(r["center_x"] - .5) for r in steps)
     trough = min(rows, key=lambda r: r["circularity"])
     result["minimum_circularity"] = trough["circularity"]
@@ -110,12 +114,75 @@ def write_table(name, rows):
         writer.writerows(rows)
 
 
+def weighted_summary(case, history):
+    with open(f"{case}_balance_weighted.csv", newline="") as stream:
+        rows = [{k: v if k == "stage" else float(v) for k, v in row.items()}
+                for row in csv.DictReader(stream)]
+    data = {"advection": [], "reinit": []}
+    index = 0
+    start = history[0]["area_initial"]
+    for step in range(1, STEPS+1):
+        for stage in (["reinit", "advection"] if step % 30 == 0 else ["advection"]):
+            if index >= len(rows):
+                raise ValueError(f"{case} missing {stage} at step {step}")
+            r = rows[index]
+            index += 1
+            if (r["step"] != step or r["stage"] != stage or
+                    abs(r["time"] - DT*(step - (stage == "reinit"))) > 1e-12 or
+                    not all(math.isfinite(v) for k, v in r.items() if k != "stage")):
+                raise ValueError(f"{case} invalid balance record at step {step}")
+            if (abs(start-r["area_start"]) > 1e-12 or
+                    abs(r["area_transport"]-r["area_start"]) > 1e-12 or
+                    abs(r["area_accepted"]-history[0]["area_initial"]) > 1e-12 or
+                    (stage == "advection" and
+                     (r["area_accepted"] != history[step]["area_final"] or
+                      r["area_raw"] != history[step]["area_predictor"]))):
+                raise ValueError(f"{case} broken patch balance at step {step}")
+            start = r["area_accepted"]
+            data[stage].append(r)
+    if index != len(rows):
+        raise ValueError(f"{case} extra balance rows")
+    for stage, group in data.items():
+        out = dict(case=case, stage=stage, count=len(group),
+                   closure_trials=sum(r["closure_steps"] for r in group),
+                   peak_transport_drift=max(abs(r["area_transport"]-r["area_start"]) for r in group),
+                   peak_accepted_drift=max(abs(r["area_accepted"]-history[0]["area_initial"]) for r in group),
+                   signed_raw_defect_sum=sum(r["area_start"]-r["area_raw"] for r in group),
+                   absolute_raw_defect_sum=sum(abs(r["area_start"]-r["area_raw"]) for r in group))
+        for key in ("l1_before", "l1_after", "l1_scalar", "two_slab_l1", "outside_capacity"):
+            if key in group[0]:
+                out["sum_" + key] = sum(r[key] for r in group)
+        for key in ("max_before", "max_after", "max_scalar", "max_q", "outside_capacity"):
+            if key in group[0]:
+                out["peak_" + key] = max(r[key] for r in group)
+        if "l1_scalar" in group[0]:
+            out["better_than_scalar"] = sum(r["l1_after"] < r["l1_scalar"] for r in group)
+        yield out
+
+
+def differences_for(case, runs, mode, reference):
+    for key in runs[reference][0]:
+        if key not in runs[mode][0] or key in ("time", "step", "velocity_time", "local_converged"):
+            continue
+        delta = [a[key]-b[key] for a, b in zip(runs[mode], runs[reference])]
+        i = max(range(len(delta)), key=lambda j: abs(delta[j]))
+        when = "velocity_time" if key in ("mean_u", "mean_v") else "time"
+        yield dict(case=case, correction=mode, metric=key,
+                   **{"final_" + reference: runs[reference][-1][key]},
+                   final_corrected=runs[mode][-1][key],
+                   **{"final_corrected_minus_" + reference: delta[-1]},
+                   max_abs_delta=abs(delta[i]), step_max_abs_delta=i,
+                   time_max_abs_delta=runs[mode][i][when],
+                   rms_delta=math.sqrt(mean(d*d for d in delta[1:])))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--modes", choices=("on", "global", "guarded"), nargs="+", default=["global"],
+    parser.add_argument("--modes", choices=("on", "global", "guarded", "weighted"), nargs="+", default=["global"],
                         help="corrected histories to compare with off")
     modes = list(dict.fromkeys(parser.parse_args().modes))
     summary, differences, histories = [], [], []
+    balances, against_global = [], []
     for case in CASES:
         runs = {}
         for mode in ["off"] + modes:
@@ -124,18 +191,15 @@ def main():
             histories.extend(dict(case=case, correction=mode, **r) for r in rows)
             summary.append(dict(case=case, correction=mode, **summarize(rows, mode != "off")))
         for mode in modes:
-            for key in runs["off"][0]:
-                if key not in runs[mode][0] or key in ("time", "step", "velocity_time", "local_converged"):
-                    continue
-                delta = [a[key]-b[key] for a, b in zip(runs[mode], runs["off"])]
-                i = max(range(len(delta)), key=lambda j: abs(delta[j]))
-                differences.append(dict(case=case, correction=mode, metric=key,
-                                        final_off=runs["off"][-1][key], final_corrected=runs[mode][-1][key],
-                                        final_corrected_minus_off=delta[-1], max_abs_delta=abs(delta[i]),
-                                        step_max_abs_delta=i,
-                                        time_max_abs_delta=runs[mode][i]["velocity_time" if key in
-                                            ("mean_u", "mean_v") else "time"],
-                                        rms_delta=math.sqrt(mean(d*d for d in delta[1:]))))
+            differences.extend(differences_for(case, runs, mode, "off"))
+        if "weighted" in modes:
+            balances.extend(weighted_summary(case, runs["weighted"]))
+            if "global" in modes:
+                against_global.extend(differences_for(case, runs, "weighted", "global"))
+    if balances:
+        write_table("rb_balance_summary.csv", balances)
+    if against_global:
+        write_table("rb_weighted_vs_global.csv", against_global)
     write_table("rb_summary.csv", summary)
     write_table("rb_differences.csv", differences)
     write_table("rb_timeseries.csv", histories)

@@ -1,5 +1,6 @@
 #include "ColorTransport.hpp"
 #include "Reconstruction.hpp"
+#include "WeightedArea.hpp"
 #include <iostream>
 
 using namespace ex48;
@@ -118,7 +119,111 @@ static void testFluxes(Grid g) {
   check(measure(g, c, initial).maximum > 1.e-3, "Missing phase transport");
 }
 
+static void testSpaceTime() {
+  const Grid one{1,1,1.};
+  const auto trace = [&](auto f) {
+    auto field = sample(one,f);
+    Field values;
+    for (auto k : one.element(0)) values.push_back(field[k]);
+    return values;
+  };
+  const auto wedge = trace([](double s, double t) { return 1.6*(t-.5)-s; });
+  check(std::abs(phaseFlux(wedge,1.,1.,1.)-.2) < 1.e-12, "Late face crossing");
+  // For u(s) = 1 - 2s + 3s^2 the same triangle has all three moments.
+  const double exact = .2*(1.-2*.8/3.+3*.8*.8/6.);
+  check(std::abs(phaseFlux(wedge,1.,.75,2.)-exact) < 1.e-12, "Q2 face moments");
+  const auto strip = trace([](double, double t) { return .01-(t-.25)*(t-.25); });
+  check(std::abs(phaseFlux(strip,1.,1.,1.)-.2) < 1.e-12, "Hidden temporal crossing");
+
+  const Grid g{64,64,1./64.,2./64.};
+  const unsigned ratio = 4;
+  const Grid coarse{16,16,g.hx*ratio,g.hy*ratio};
+  const SpaceTimeFlux transport(g,ratio);
+  // A full phase must remain full even when the input velocity has divergence.
+  auto u = sample(g, [](double x, double y) { return x*(1.-x)*y*(2.-y); });
+  auto v = sample(g, [](double x, double y) { return (x-.3)*y*(2.-y); });
+  Field full(g.nodes(),1.), volumes(coarse.cells(),coarse.cellArea());
+  transport.advance(volumes,full,full,u,v,.01);
+  for (double volume : volumes)
+    check(std::abs(volume-coarse.cellArea()) < 1.e-13,"Balanced face means");
+
+  // Curl of a C1 piecewise Q2 streamfunction. Closed box with constant
+  // vertical velocity on a neighborhood of the entire moving circle.
+  const auto sx = [](double x) { return std::max(0.,std::abs(x-.5)-.25); };
+  const auto sy = [](double y) { return std::max(0.,std::abs(y-1.)-.75); };
+  u = sample(g,[&](double x,double y) {
+    const double f = x-.5-std::copysign(8*sx(x)*sx(x),x-.5);
+    return .15*f*std::copysign(32*sy(y),y-1.);
+  });
+  v = sample(g,[&](double x,double y) { return .15*(1.-16*sx(x))*(1.-16*sy(y)*sy(y)); });
+  const auto disk = [&](double dy) {
+    return sample(g,[=](double x,double y) {
+      return .105*.105-(x-.5)*(x-.5)-(y-.8-dy)*(y-.8-dy);
+    });
+  };
+  auto start = disk(0.);
+  const double a = integrateArea(g,start).area;
+  WeightedArea method(g,ratio,start,a);
+  const double dt = .025;
+  auto moved = advect(g,start,u,v,dt);
+  auto b = method.afterAdvection(start,moved,u,v,dt,true);
+  check(b.correction.before.l1 < 1.e-11 && b.temporalL1 < 1.e-11, "Translation flux");
+  check(std::abs(b.transported-a) < 1.e-13, "Face cancellation");
+  for (auto& x : u) x *= -1.;
+  for (auto& y : v) y *= -1.;
+  auto back = advect(g,moved,u,v,dt);
+  b = method.afterAdvection(moved,back,u,v,dt,true);
+  check(b.correction.after.l1 < 1.e-11, "Reverse translation");
+  // Equal and opposite defects are invisible to scalar closure.
+  auto displaced = disk(.0005);
+  b = method.afterReinit(displaced,true);
+  check(std::abs(b.correction.before.total-a) < 1.e-12 &&
+        b.correction.after.l1 < b.scalar.l1 && b.maxLocalShift > 0., "Signed reinit correction");
+  Field zero(g.nodes());
+  auto still = displaced;
+  b = method.afterAdvection(displaced,still,zero,zero,.01,true);
+  check(b.correction.before.l1 < 1.e-12, "Reinit counted twice");
+  for (auto& x : still) x -= 1.e-5;
+  b = method.afterAdvection(displaced,still,zero,zero,.01,true);
+  check(std::abs(b.correction.after.total-a) <= areaTolerance, "Weighted scalar closure");
+}
+
+// A smooth solenoidal velocity on the 1 x 2 box, followed by its
+// negative. The exact return map is the identity even for a deformed disk.
+static void testReversal() {
+  const Grid g{64,64,1./64.,2./64.};
+  auto u = sample(g, [](double x, double y) { return x*(1.-x)*(1.-y); });
+  auto v = sample(g, [](double x, double y) { return .5*(2*x-1.)*y*(2.-y); });
+  const auto start = sample(g,bubble);
+  const auto original = fractions(g,start);
+  const double a = area(g,original);
+  for (auto mode : {Correction::Off, Correction::Global, Correction::Weighted}) {
+    WeightedArea method(g,4,start,a);
+    auto psi = start;
+    for (unsigned n = 0; n < 40; ++n) {
+      if (n == 20) {
+        for (auto& x : u) x *= -1.;
+        for (auto& y : v) y *= -1.;
+      }
+      auto next = advect(g,psi,u,v,.01);
+      if (mode == Correction::Weighted) method.afterAdvection(psi,next,u,v,.01);
+      else correctArea(g,next,a,mode);
+      psi.swap(next);
+    }
+    const auto error = measure(g,fractions(g,psi),original);
+    std::cout << "Reversal " << modeName(mode) << " area drift " << error.total-a
+              << " integrated fraction difference " << error.l1 << '\n';
+    check(error.l1 < 1.e-3, "Large reversal shape error");
+    if (mode != Correction::Off)
+      check(std::abs(error.total-a) <= areaTolerance, "Area error after reversal");
+    for (auto& x : u) x *= -1.;
+    for (auto& y : v) y *= -1.;
+  }
+}
+
 int main() {
+  testReversal();
+  testSpaceTime();
   testCuts();
   testFluxes({8,16,.125});
   const Grid rectangle{16,16,1./16.,2./16.};

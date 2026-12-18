@@ -2,9 +2,9 @@
 
 This is a 2D experiment based on MultiPhase/ex46 at `63cdf9a`. It keeps
 the Taylor–Hood velocity and two pressure fields, pressure ghost penalties,
-flow field split, and semi-Lagrangian RK4 predictor. The experiment asks how
-closely a continuous Q2 interface can follow an independently conserved
-cell fraction at every step.
+flow field split, and semi-Lagrangian RK4 predictor. The default corrects the area of a closed bubble
+directly from its Q2 level set. No conservative color field is transported
+in either the default path or the uncorrected baseline.
 
 ## Full RB1 and RB2 comparison
 
@@ -18,59 +18,31 @@ cd build/applications/MultiPhase/ex48
 ./run_benchmarks.sh
 ```
 
-The launcher runs RB1 and RB2 with correction off and with the guarded
-local method. It writes one
-log and CSV per run and calls `python3 compare_bubbles.py` after all four
-finish. Its default is one MPI rank and no VTK snapshots. To use multiple
-MPI ranks and save snapshots at 30-step intervals, set `NPROC` and
-`PRINT_EVERY` in the environment. The mass step remains on rank zero.
-
-For a single run use, for example,
+The launcher runs `off` and `global` for both cases and writes one log and
+CSV per run. It calls `python3 compare_bubbles.py` after all four finish.
+The default is one MPI rank and no VTK snapshots. To use multiple MPI ranks
+and save snapshots, set `NPROC` and `PRINT_EVERY` in the environment. The
+correction runs on rank zero. For a single case use, for example,
 
 ```sh
-./run_ex48.sh --benchmark rb2 --mass guarded --print-every 0
+./run_ex48.sh --benchmark rb2 --mass global --print-every 0
 ```
 
-For a separate control that uses only a global scalar shift, run
-`INCLUDE_GLOBAL=1 ./run_benchmarks.sh`. This adds two histories named
-`rb1_mass_global.csv` and `rb2_mass_global.csv`. The control projects
-the accepted area onto the same conservative target without trying
-to fit each cell. It uses the sum of the nine cut derivatives to
-initialize the scalar solve. The original `on` path still applies the
-local reconstruction and then closes any remaining global defect.
-The optional `guarded` mode attempts the same six local updates. It
-keeps the result only when both the cell and area tolerances are met.
-Otherwise it discards all local updates and applies the scalar shift
-to the original predictor. This distinguishes global conservation from
-local convergence. The original `on` path can accept large intermediate
-updates even when the global defect is small.
-
-Use `./run_benchmarks.sh guarded global` to run both controls against
-the uncorrected cases. The script always includes `off`. To compare saved histories without
-running FEMuS again, use `python3 compare_bubbles.py --modes guarded global`
-or supply any combination of the three correction modes. The comparison
-requires a complete history for each selected case and mode.
-
-**Reproducing the original local method.** Use `--mass on` with
-`run_ex48.sh` to investigate it separately. In the 64 × 64 RB1 test
-with one MPI rank, the original method advanced through step 109.
-The corresponding RB2 run advanced through step 293. RK4 departure
-points left the domain on the following steps in both runs.
-The launcher defaults to `guarded` for the full suite.
-Supplying `on` explicitly to `run_benchmarks.sh` reproduces the original
-experiment and can interrupt the suite. A direct run without a mass
-option still uses the original method for backward compatibility.
+The previous cell-based experiments remain opt-in. Only `--mass on` and
+`--mass guarded` allocate and transport `Ccons`. The latter discards
+unconverged local fits before applying a scalar shift. Use
+`./run_benchmarks.sh global guarded` to include both alongside `off`.
+The original `on` method became unstable at steps 110 and 294 for RB1
+and RB2, respectively. Test it separately. The comparison script needs a
+complete history for each selected case and mode.
 
 The benchmark preset fixes 300 steps over [0,3], Δt = 0.01. It uses
 the full 1 × 2 domain with an 8 × 8 base mesh and five uniform
 refinements. Velocity and pressure use 64 × 64 cells on level 3. The
-Q2 interface and conservative cell fractions use 256 × 256 cells on
-level 5, an offset of two. These are counts of elements. Each velocity
+Q2 interface uses 256 × 256 cells on level 5, an offset of two. These are counts of elements. Each velocity
 component has 129 × 129 nodes and the level set has 513 × 513 nodes.
-The cells have different horizontal and vertical sizes. Face fluxes use
-the appropriate normal spacing, the pressure-like projection for the
-color flux uses the inverse squared spacings, and area uses hx times hy.
-All cases use closest-point reinitialization every 30 steps.
+The cells have different horizontal and vertical sizes. The area
+weight is hx times hy. All cases use closest-point reinitialization every 30 steps.
 
 | Case | Bubble density | Outer density | Bubble viscosity | Outer viscosity | Surface tension |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -88,7 +60,7 @@ selection. They are distinct from the area obtained by integrating the
 positive Q2 region. Small overshoots of planar circularity above one
 can occur.
 
-The four `rb1_mass_{off,guarded}.csv` and `rb2_mass_{off,guarded}.csv` histories
+The four `rb1_mass_{off,global}.csv` and `rb2_mass_{off,global}.csv` histories
 contain 301 rows each. Re-running a configuration replaces its files.
 The comparison script checks for missing steps and nonfinite values,
 then produces three tables.
@@ -109,17 +81,35 @@ midpoint of the step, recorded in `velocity_time`. The last velocity is
 sampled at 2.995 on the final geometry at 3. No extra velocity solve is
 performed. The initial velocity is zero. `step_seconds` includes the
 flow solve, reinitialization when scheduled, transport and diagnostics
-up to CSV output. `seconds` measures color transport, correction and
-publication of the fields. Both modes transport the fractions independently
-on their own evolving interfaces. The correction-off case still measures
-its local discrepancies. A small global defect does not imply small
-local errors. Inspect the closure and local tolerance counts together.
+up to CSV output. `seconds` measures the area calculation, correction and
+field publication. It includes color transport only when a local method
+was selected. Residuals against per-cell targets exist only in those
+runs. Combined tables leave unavailable values empty and differences
+are computed only for metrics present in both histories.
 
-## Measured results on the uniform hierarchy
+## Scalar correction for a closed bubble
+
+Store the initial area A0 using a sharp Q2 cut integral. After each RK4
+prediction, find one scalar q such that the positive area of ψ* − q
+equals A0 to an absolute tolerance of 1e−12. The initial slope is
+−∫δ(ψ*) dx. `AreaCorrection.hpp` computes the area and slope together
+using only the constant volume and delta moments, H00 and δ00, on
+each cut cell. The delta weight already includes the inverse gradient.
+Subsequent safeguarded secant or bisection trials request H00 alone.
+There is no face projection, fraction update or local Newton solve.
+`off` measures the predictor with H00 alone and leaves it unchanged.
+
+The mask `C` is still derived from the accepted level set for the flow
+assembly. It is not transported. The target A0 assumes a closed domain,
+constant phase density, no phase change and no net injection. Open
+boundaries or sources would require an appropriate area budget.
+One total area constraint cannot preserve separate bubbles independently.
+
+## Earlier measurements with transported color
 
 Each complete run used one MPI rank, Δt = 0.01 and reinitialization
 every 30 steps. The following measurements come from the benchmark
-code at `e28b28f`. The peak drift is the largest absolute Q2 area
+code at `e28b28f`, before removing color from `global` and `off`. The peak drift is the largest absolute Q2 area
 change from step zero. The other three columns use planar diagnostics.
 
 | Case | Correction | Peak area drift | Final vertical center | Peak rise speed | Minimum circularity |
@@ -145,7 +135,7 @@ uncorrected values were 0.959 and 0.496. The original RB2 log also
 reported four cut quadrature tolerance warnings. Neither incomplete
 history is used in the full-interval table.
 
-## Original small RB1 smoke test
+## Small RB1 smoke test
 
 Use an existing FEMuS build configured with `BUILD_MULTI_PHASE=ON`.
 From the repository root, with the build directory named `build`, run
@@ -172,7 +162,7 @@ the same correction setting.
 | `--stop-after-step` | 0 | Stop early while keeping the original step size, or use 0 for the full run |
 | `--print-every` | 30 | VTK interval in steps, or 0 to disable |
 | `--reinit-every` | 30 | Closest-point reinitialization interval in steps, or 0 to disable |
-| `--mass` | on | Use `off` for advection alone, `global` for scalar closure, `guarded` for local reconstruction with rollback, or `on` for the original method. All modes transport the conservative fractions |
+| `--mass` | global | `off` for advection alone, `global` for area control, `guarded` or `on` for the legacy local methods |
 
 The full RB1 box is [0,1] × [0,2]. The initial radius is 0.25, the center
 is (0.5, 0.5), and the area is π/16. The shared RB1 configuration supplies
@@ -181,7 +171,7 @@ vertical gravity −0.98. The sides allow slip and the ends are no-slip.
 In the original smoke test, the three uniform meshes have 8 × 16, 16 × 32 and 32 × 64 QUAD9 cells.
 Flow is solved through level 1 and the interface lives on level 2.
 
-## One step
+## Optional cell-based methods
 
 1. Solve the ex46 momentum and continuity equations using the previous
    corrected geometry. The first velocity solve takes a half step. Later
@@ -204,7 +194,7 @@ Flow is solved through level 1 and the interface lives on level 2.
    the flow classification `C` and its coarse restriction. Keep `Ccons`
    independent even when local reconstruction does not converge.
 
-## Reconstruction and integration
+### Local reconstruction and integration
 
 In FEMuS the rising bubble is the **positive** phase. With predictor ψ* and
 correction q, a cell residual is the fraction of ψ* − q > 0 minus `Ccons`.
@@ -236,17 +226,18 @@ A pure cell with no interface derivative still contributes to the errors.
 If the local solve stalls or exhausts its budget with an outstanding area
 defect, a safeguarded scalar shift attempts to close that defect. The CSV
 reports this separately and remeasures the local errors after the shift.
-A failed global closure raises an error. For `global`, `closure_steps` counts the scalar trials and `iterations` is always zero.
+A failed global closure raises an error.
 
 ## Reading the results
 
-`mass_on.csv` and `mass_off.csv` include the initial state and every step.
-VTK output goes to `output_on` and `output_off`. Each new run replaces its
+`mass_global.csv` and `mass_off.csv` include the initial state and every step.
+VTK output goes to `output_global` and `output_off`. Each new run replaces its
 CSV. The velocity is the staggered velocity used for that transport step.
 
 | Columns | Interpretation |
 | --- | --- |
-| `area_initial`, `area_cons`, `area_predictor`, `area_final` | Initial Q2 area, conservative target, transported area and accepted Q2 area |
+| `area_initial`, `area_target`, `area_predictor`, `area_final` | Initial Q2 area, target, transported area and accepted Q2 area |
+| `area_cons` | Total transported DG0 fraction area, local methods only |
 | `area_drift` | Signed final Q2 area minus the initial Q2 area |
 | `l1_before`, `l1_after` | Sum of absolute cell fraction errors weighted by cell area |
 | `max_before`, `max_after` | Largest absolute cell fraction error, including inactive cells |
@@ -256,15 +247,18 @@ CSV. The velocity is the staggered velocity used for that transport step.
 | `substeps`, `seconds` | Color substeps and elapsed mass-step time including field publication |
 | `planar_area`, `center_y`, `mean_v`, `circularity` | Existing planar diagnostics from ex46, with a different area approximation |
 
-Use `area_drift` for mass conservation and `max_after` to check local
-agreement. The planar diagnostic can differ from π/16 even at step zero.
+Use `area_drift` for mass conservation. Local errors, color bounds,
+substeps, local iterations, backtracks and rollback flags appear only
+for `guarded` and `on`. The CSV reader also accepts histories from the
+earlier benchmark, using `area_cons` as the target when needed. The
+planar diagnostic can differ from π/16 even at step zero.
 
 ## Scope
 
-The fixed Cartesian hierarchy avoids remapping the conserved fractions.
+The default path requires only the initial area on the fixed hierarchy.
 The mass algorithm gathers owned DOFs on rank zero and broadcasts accepted
 fields. This is intended for two-dimensional experiments. Dynamic AMR, 3D,
-distributed reconstruction and restart of the additional field remain
+distributed reconstruction and checkpoint restart remain
 outside this prototype. `FlowAssembly.hpp` is an application-local copy
 of the ex46 assembly so changes to ex46 need separate review here.
 
@@ -273,7 +267,7 @@ Jacobian entries in both integration directions, stationary and moving
 fluxes, subcycling, local reconstruction, the disabled path, a uniform scalar shift and an
 incompatible target that exercises global closure.
 
-## Original small-grid validation run
+## Original small-grid validation run with local reconstruction
 
 With one MPI rank, Δt = 0.001 and reinitialization every 30 steps,
 the first 100 steps reached t = 0.1. The peak absolute Q2 area drift

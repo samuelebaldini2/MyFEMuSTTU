@@ -24,27 +24,34 @@ static double bubble(double x, double y) {
 static void testCuts() {
   const Grid g{1,1,1.};
   const auto ids = g.element(0);
-  const auto circle = integrate(sample(g, bubble), ids, true);
+  const auto circle = integrate(sample(g, bubble), ids, Moments::Nodal);
   const double pi = std::acos(-1.);
   check(std::abs(circle.fraction - pi/16.) < 1.e-11, "Interior circle area");
   check(std::abs(std::accumulate(circle.jacobian.begin(), circle.jacobian.end(), 0.) + pi)
         < 1.e-9, "Coarea normalization");
+  const auto scalar = integrateArea(g, sample(g, bubble), true);
+  check(std::abs(scalar.area - pi/16.) < 1.e-11, "H00 circle");
+  check(std::abs(scalar.slope + pi) < 1.e-9, "Delta00 circle");
   // Same-sign samples can still hide two interior roots.
   const auto thin = sample(g, [](double x, double) { return .01 - (x-.25)*(x-.25); });
-  check(std::abs(integrate(thin, ids, false).fraction-.2) < 1.e-11, "Interior strip");
+  check(std::abs(integrate(thin, ids, Moments::Volume).fraction-.2) < 1.e-11, "Interior strip");
   for (int axis = 0; axis < 2; ++axis) {
     auto field = sample(g, [=](double x, double y) {
       if (axis) std::swap(x,y);
       return .037*(.19 + .51*x*x + .04*x*x*y*y - y);
     });
-    const auto cut = integrate(field, ids, true);
+    const auto cut = integrate(field, ids, Moments::Nodal);
+    const auto scalarCut = integrate(field, ids, Moments::UniformShift);
+    check(std::abs(cut.fraction - scalarCut.fraction) < 1.e-11, "H00 vs Q2");
+    const double sum = std::accumulate(cut.jacobian.begin(), cut.jacobian.end(), 0.);
+    check(std::abs(sum - scalarCut.shiftDerivative) < 1.e-9, "Delta00 vs Q2 nodal sum");
     for (unsigned i = 0; i < 9; ++i) {
       const double eps = 1.e-7;
       const double value = field[ids[i]];
       field[ids[i]] = value - eps;
-      const double plus = integrate(field, ids, false).fraction;
+      const double plus = integrate(field, ids, Moments::Volume).fraction;
       field[ids[i]] = value + eps;
-      const double minus = integrate(field, ids, false).fraction;
+      const double minus = integrate(field, ids, Moments::Volume).fraction;
       field[ids[i]] = value;
       check(std::abs(cut.jacobian[i] - (plus-minus)/(2*eps)) < 1.e-7, "Q2 Jacobian");
     }
@@ -59,9 +66,9 @@ static void testReconstruction() {
   check(std::abs(area(g, target) - std::acos(-1.)/16.) < 1.e-11, "RB1 area");
   auto star = sample(g, [](double x, double y) { return bubble(x,y) + 2.e-5*x*y; });
   auto trial = star;
-  inverse.correct(trial, target, Correction::Off);
+  correctArea(g, trial, area(g,target), Correction::Off);
   check(trial == star, "Disabled correction changed Psi");
-  const auto global = inverse.correct(trial, target, Correction::Global);
+  const auto global = correctArea(g, trial, area(g,target), Correction::Global);
   check(global.iterations == 0 && global.closureSteps > 0, "Global control ran local iterations");
   check(std::abs(area(g,fractions(g,trial))-area(g,target)) <= 1.e-12, "Global control area");
   for (unsigned i = 0; i < g.nodes(); ++i)
@@ -79,7 +86,7 @@ static void testReconstruction() {
   incompatible[0] += .001;
   auto failed = sample(g, [](double x, double y) { return bubble(x,y) + 2.e-5*x*y; });
   auto reference = failed;
-  inverse.correct(reference, incompatible, Correction::Global);
+  correctArea(g, reference, area(g,incompatible), Correction::Global);
   const auto retry = inverse.correct(failed, incompatible, Correction::Guarded);
   check(retry.iterations && retry.rolledBack && !retry.localConverged, "Missing local rollback");
   check(failed == reference, "Rollback left a partial local correction");

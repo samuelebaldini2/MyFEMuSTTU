@@ -6,7 +6,7 @@ namespace ex48 {
 
 struct Options {
   unsigned steps = 3000, stop = 0, printEvery = 30, reinitEvery = 30;
-  Correction correction = Correction::Local;
+  Correction correction = Correction::Global;
   std::string benchmark;
 
   Options(int& argc, char** argv) {
@@ -84,7 +84,7 @@ inline void runRisingBubble(const Options& options) {
   buildGrid(mesh, cfg);
   BBoxToIel bbox(mesh, 0, 3);
   MultiLevelSolution fields(&mesh);
-  addFields(fields, true);
+  addFields(fields, needsColor(options.correction));
   InitLevelSet(fields, "Psi", Psi(cfg.psi));
   const double hC = GetMaxElementH(mesh.GetLevel(levelC), levelC);
   MassStep mass(fields, cfg, options.correction, options.benchmark);

@@ -64,7 +64,7 @@ public:
   MassStep(MultiLevelSolution& state, const SimulationConfig& cfg, Correction correction, const std::string& name)
     : grid{cfg.n[0] << levelF, cfg.n[1] << levelF, 1./(cfg.n[0] << levelF), 2./(cfg.n[1] << levelF)},
       fields(state), mesh(*state.GetMultilevelMesh()->GetLevel(levelF)),
-      rank(mesh.processor_id()), color(grid.cells()), mode(correction), benchmark(name) {
+      rank(mesh.processor_id()), mode(correction), benchmark(name) {
     const auto& x = *mesh._topology->_Sol[0];
     const auto& y = *mesh._topology->_Sol[1];
     const auto& psi = field("Psi");
@@ -75,25 +75,34 @@ public:
       cells.push_back(unsigned(x(mid)/grid.hx) + grid.nx*unsigned(y(mid)/grid.hy));
     }
 
-    oldPsi = gather("Psi");
+    auto start = gather("Psi");
+    const bool local = needsColor(mode);
+    if (local) color.resize(grid.cells()); // MPI receive buffer for Ccons
     onRoot([&] {
-      transport.reset(new ColorTransport(grid));
-      inverse.reset(new Reconstruction(grid));
-      color = fractions(grid, oldPsi);
-      initial = area(grid, color);
+      if (local) {
+        transport.reset(new ColorTransport(grid));
+        inverse.reset(new Reconstruction(grid));
+        oldPsi.swap(start);
+        color = fractions(grid, oldPsi);
+        initial = area(grid, color);
+      } else {
+        initial = integrateArea(grid, start).area;
+      }
       if (std::abs(initial - std::acos(-1.)/16.) > 1.e-10)
         throw std::runtime_error("Unexpected initial bubble area on the Q2 grid");
       csv.exceptions(std::ios::badbit | std::ios::failbit);
       const auto prefix = benchmark.empty() ? std::string() : benchmark + "_";
       csv.open(prefix + "mass_" + modeName(mode) + ".csv");
       csv << std::setprecision(17)
-          << "step,time,area_initial,area_cons,area_predictor,area_final,area_drift,"
-             "l1_before,l1_after,max_before,max_after,local_converged,iterations,"
-             "backtracks,closure_steps,shift,max_q,substeps,seconds,planar_area,"
-             "center_y,mean_v,circularity,center_x,mean_u,perimeter,outer_area,total_area,"
-             "flow_seconds,step_seconds,velocity_time,color_min,color_max,local_rollback\n";
+          << "step,time,area_initial,area_target,area_predictor,area_final,area_drift,"
+             "closure_steps,shift,max_q,seconds,planar_area,center_y,mean_v,circularity,"
+             "center_x,mean_u,perimeter,outer_area,total_area,flow_seconds,step_seconds,velocity_time";
+      if (local)
+        csv << ",area_cons,l1_before,l1_after,max_before,max_after,local_converged,"
+               "iterations,backtracks,substeps,color_min,color_max,local_rollback";
+      csv << std::endl;
     });
-    publish("Ccons", color, cells);
+    if (local) publish("Ccons", color, cells);
   }
 
   void advance(unsigned step, double dt, const SimulationConfig& cfg,
@@ -105,18 +114,21 @@ public:
     const double afterTransport = MPI_Wtime();
     Report report;
     unsigned substeps = 0;
+    const bool local = needsColor(mode);
     onRoot([&] {
-      if (step) {
+      if (!step) {
+        report.before.total = report.after.total = initial;
+        report.localConverged = local;
+      } else if (local) {
         substeps = transport->advance(color, u, v, oldPsi, psi, dt);
         report = inverse->correct(psi, color, mode);
         oldPsi = psi;
       } else {
-        report.before = report.after = measure(grid, color, color);
-        report.localConverged = true;
+        report = correctArea(grid, psi, initial, mode);
       }
     });
     if (step && (mode != Correction::Off || !benchmark.empty())) publish("Psi", psi, nodes);
-    if (step) publish("Ccons", color, cells);
+    if (step && local) publish("Ccons", color, cells);
     const double elapsed = MPI_Wtime()-afterTransport;
     LevelSetDiagnostics planar;
     if (benchmark.empty()) {
@@ -131,23 +143,28 @@ public:
       RestrictPWDCField(fields, "C", levelC, levelF);
     }
     onRoot([&] {
-      csv << step << ',' << step*dt << ',' << initial << ',' << area(grid,color) << ','
+      const double target = local ? area(grid, color) : initial;
+      csv << step << ',' << step*dt << ',' << initial << ',' << target << ','
           << report.before.total << ',' << report.after.total << ',' << report.after.total-initial << ','
-          << report.before.l1 << ',' << report.after.l1 << ',' << report.before.maximum << ','
-          << report.after.maximum << ',' << report.localConverged << ',' << report.iterations << ','
-          << report.backtracks << ',' << report.closureSteps << ',' << report.shift << ','
-          << report.maxChange << ',' << substeps << ',' << elapsed << ',' << planar.innerArea << ','
+          << report.closureSteps << ',' << report.shift << ',' << report.maxChange << ','
+          << elapsed << ',' << planar.innerArea << ','
           << planar.barycenter[1] << ',' << planar.meanVelocity[1] << ',' << planar.circularity << ','
           << planar.barycenter[0] << ',' << planar.meanVelocity[0] << ',' << planar.interfaceLength
           << ',' << planar.outerArea << ',' << planar.totalArea << ',' << flowSeconds
-          << ',' << (step ? MPI_Wtime()-stepStart : 0.) << ',' << (step ? (step-.5)*dt : 0.)
-          << ',' << *std::min_element(color.begin(), color.end())
-          << ',' << *std::max_element(color.begin(), color.end()) << ',' << report.rolledBack << std::endl;
+          << ',' << (step ? MPI_Wtime()-stepStart : 0.) << ',' << (step ? (step-.5)*dt : 0.);
+      if (local)
+        csv << ',' << target << ',' << report.before.l1 << ',' << report.after.l1 << ','
+            << report.before.maximum << ',' << report.after.maximum << ',' << report.localConverged
+            << ',' << report.iterations << ',' << report.backtracks << ',' << substeps
+            << ',' << *std::min_element(color.begin(), color.end())
+            << ',' << *std::max_element(color.begin(), color.end()) << ',' << report.rolledBack;
+      csv << std::endl;
       std::ostringstream line;
       line << std::scientific << std::setprecision(5) << (benchmark.empty() ? "rb1" : benchmark)
-                << " step=" << step << " area drift=" << report.after.total-initial
-                << " max local residual=" << report.after.maximum << " Newton=" << report.iterations
-                << " closure=" << report.closureSteps;
+           << " step=" << step << " area drift=" << report.after.total-initial
+           << " closure=" << report.closureSteps;
+      if (local)
+        line << " max local residual=" << report.after.maximum << " Newton=" << report.iterations;
       std::cout << line.str() << std::endl;
     });
   }

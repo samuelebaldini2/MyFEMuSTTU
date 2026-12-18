@@ -4,8 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}" OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
 # Explicit modes can be selected independently of the original local method.
-modes=("${@:-guarded}")
-if (( $# == 0 )) && [[ "${INCLUDE_GLOBAL:-0}" == 1 ]]; then modes+=(global); fi
+modes=("${@:-global}")
+if (( $# == 0 )) && [[ "${INCLUDE_GLOBAL:-0}" == 1 ]]; then modes+=(guarded); fi
 for mode in "${modes[@]}"; do
   case "$mode" in
     on|guarded|global) ;;

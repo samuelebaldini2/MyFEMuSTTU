@@ -33,9 +33,12 @@ struct Grid {
   }
 };
 
+enum class Moments { Volume, UniformShift, Nodal };
+
 struct Cut {
   double fraction = 0.;
   std::array<double, 9> jacobian = {};
+  double shiftDerivative = 0.;
 };
 
 // A cheap sufficient sign certificate, including interior extrema.
@@ -55,33 +58,12 @@ inline int strictPhase(const Field& psi, const std::array<unsigned, N>& ids) {
   return 0;
 }
 
-// psi is positive inside both bubbles. The affine map's determinant divides out
-// of both the fraction and its derivative with respect to q in psi* - q.
-inline Cut integrate(const Field& psi, const Nodes& ids, bool linearize) {
+// Reference moments on an already classified cut. Delta entries
+// use the normalized polynomial, so divide them by the field scale.
+inline std::vector<long double> rawMoments(const CutFemLevelSetData& field,
+                                             unsigned degree, bool linearize,
+                                             const std::vector<unsigned char>& request) {
   using namespace FELevelSetMoments;
-  const int phase = strictPhase(psi, ids);
-  if (phase) return Cut{phase > 0 ? 1. : 0., {}};
-  Field local(9);
-  for (unsigned i = 0; i < 9; ++i) local[i] = psi[ids[i]];
-  const CutFemLevelSetData field(QUAD, local, 1, CutFemLevelSetData::Detection::Precise);
-  Cut cut;
-  if (field.GetPhase() != 0) {
-    cut.fraction = field.GetPhase() > 0 ? 1. : 0.;
-    return cut;
-  }
-
-  // Use one prepared planar integration. Select H_00 and, only for a
-  // linearization, the nine delta moments x^i y^j with i,j <= 2.
-  // The plain delta already contains the inverse gradient (coarea).
-  const unsigned degree = linearize ? 4 : 0;
-  const unsigned count = (degree+1)*(degree+2)/2;
-  std::vector<unsigned char> request(2*count, 0);
-  request[0] = 1;
-  if (linearize)
-    for (unsigned i = 0; i <= 2; ++i)
-      for (unsigned j = 0; j <= 2; ++j)
-        request[count + ReferenceMomentIndex2D(degree, i, j)] = 1;
-
   const long double scale = field.GetNormalizationScale();
   PreparedPlane plane;
   plane.Bind(field, scale, false, false, -1, nullptr, 0, nullptr);
@@ -95,8 +77,48 @@ inline Cut integrate(const Field& psi, const Nodes& ids, bool linearize) {
       0, false, &boundaries, OuterQuadratureRules(), false, -1, &plane);
   if (!std::isfinite(moments[0]) || moments[0] < -1.e-10 || moments[0] > 1.+1.e-10)
     throw std::runtime_error("Invalid QUAD9 phase fraction");
+  return moments;
+}
+
+// psi is positive inside both bubbles. The affine map's determinant divides out
+// of both the fraction and its derivative with respect to q in psi* - q.
+inline Cut integrate(const Field& psi, const Nodes& ids, Moments kind) {
+  using namespace FELevelSetMoments;
+  const int phase = strictPhase(psi, ids);
+  if (phase) return Cut{phase > 0 ? 1. : 0., {}};
+  Field local(9);
+  for (unsigned i = 0; i < 9; ++i) local[i] = psi[ids[i]];
+  const CutFemLevelSetData field(QUAD, local, 1, CutFemLevelSetData::Detection::Precise);
+  Cut cut;
+  if (field.GetPhase() != 0) {
+    cut.fraction = field.GetPhase() > 0 ? 1. : 0.;
+    return cut;
+  }
+
+  // The uniform direction is sum_i N_i = 1. Its derivative only
+  // needs delta_00 in addition to H_00, both in the same cut pass.
+  const bool linearize = kind != Moments::Volume;
+  const unsigned degree = kind == Moments::Nodal ? 4 : 0;
+  const unsigned count = (degree+1)*(degree+2)/2;
+  std::vector<unsigned char> request(2*count, 0);
+  request[0] = 1;
+  if (kind == Moments::UniformShift) request[count] = 1;
+  if (kind == Moments::Nodal)
+    for (unsigned i = 0; i <= 2; ++i)
+      for (unsigned j = 0; j <= 2; ++j)
+        request[count + ReferenceMomentIndex2D(degree, i, j)] = 1;
+
+  const auto moments = rawMoments(field, degree, linearize, request);
+  const long double scale = field.GetNormalizationScale();
   cut.fraction = std::max(0., std::min(1., double(moments[0])));
   if (!linearize) return cut;
+  if (kind == Moments::UniformShift) {
+    // Undo the level-set normalization. The plain delta already
+    // includes the inverse gradient, and psi is corrected by -q.
+    cut.shiftDerivative = -moments[count]/scale;
+    if (!std::isfinite(cut.shiftDerivative)) throw std::runtime_error("Singular QUAD9 interface");
+    return cut;
+  }
 
   // Coefficients of the three unit-interval Lagrange polynomials.
   constexpr int basis[3][3] = {{1,-3,2}, {0,4,-4}, {0,-1,2}};
